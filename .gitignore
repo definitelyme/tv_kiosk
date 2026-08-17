@@ -9,3 +9,11 @@ build/
 .cxx
 .kotlin/
 local.properties
+
+# Signing material must never reach the repo. The release keystore lives outside
+# the working tree and reaches CI through the KIOSK_KEYSTORE_BASE64 secret; this is
+# a backstop against a stray `git add -A`, not the mechanism.
+*.jks
+*.keystore
+*.p12
+keystore.properties

@@ -47,44 +47,80 @@ deliberately below every real release so a dev APK never masquerades as an upgra
 The workflow re-reads the built APK with `aapt2` and fails if the manifest version
 does not match the tag.
 
-## Signing — required for installable builds
+## Signing
 
-Without a keystore the workflow still runs, but publishes
-`app-release-unsigned.apk`, which **cannot be installed**. The release notes say so.
+Already configured. Four repository secrets are set:
 
-Signing matters beyond that: Android refuses to update an app whose signature
-changed. Sign every release with the *same* keystore, or each new version has to be
-uninstalled and reinstalled, losing app data. Do not let CI generate a keystore per
-run for the same reason.
-
-Generate one once and keep it safe — losing it means never being able to update
-this app again:
-
-```bash
-keytool -genkeypair -v \
-  -keystore kiosk-release.jks \
-  -alias kiosk \
-  -keyalg RSA -keysize 4096 -validity 10000
-```
-
-Base64 it for transport through a secret:
-
-```bash
-base64 -i kiosk-release.jks | pbcopy
-```
-
-Then add four repository secrets (Settings → Secrets and variables → Actions):
-
-| Secret | Value |
+| Secret | Holds |
 |---|---|
-| `KIOSK_KEYSTORE_BASE64` | the base64 blob from above |
+| `KIOSK_KEYSTORE_BASE64` | the keystore itself, base64-encoded |
 | `KIOSK_KEYSTORE_PASSWORD` | keystore password |
-| `KIOSK_KEY_ALIAS` | `kiosk`, or whatever `-alias` you used |
-| `KIOSK_KEY_PASSWORD` | key password (often the same as the store password) |
+| `KIOSK_KEY_ALIAS` | `releaseKey` |
+| `KIOSK_KEY_PASSWORD` | key password |
 
-Keep the `.jks` out of the repo. `app/build.gradle.kts` only wires up a signing
-config when `KIOSK_KEYSTORE_FILE` points at a file that exists, so local builds and
-unsigned CI builds both keep working.
+The keystore is binary, so base64 is the only way to carry it in a secret. The
+workflow decodes it to `$RUNNER_TEMP` at build time and it never touches the repo.
+The other three are stored as plain secret values — base64 would add nothing, since
+a secret is already masked in logs.
+
+They are **secrets, not Actions variables**, on purpose: variables are stored and
+displayed in plaintext and appear unmasked in logs, which is no place for a signing
+password. Change any of them in Settings → Secrets and variables → Actions.
+
+### The keystore itself
+
+```
+~/.android-keystores/tv_kiosk-release.jks
+```
+
+Certificate `CN=Brendan, OU=TV Kiosk, O=definitelyme`, RSA 4096, alias
+`releaseKey`, valid to January 2054, SHA-256 fingerprint
+`55d667fe457e9b52877cb3aac2708dca5bef41d6f3c60a8c507726e431dae165`.
+
+**Back this file up somewhere durable.** It is outside the repo and ignored by
+`.gitignore`, which means nothing in version control protects it. Lose it and this
+app can never be updated again — Android refuses to install an APK whose signing
+certificate differs from the installed one, so every future release would require
+an uninstall, taking app data with it. That is also why CI must never generate a
+keystore per run.
+
+### Changing the password
+
+Changing `KIOSK_KEYSTORE_PASSWORD` alone will break the build. The secret only
+tells Gradle what the password *is* — the keystore has its own copy. Change both:
+
+```bash
+keytool -storepasswd -keystore ~/.android-keystores/tv_kiosk-release.jks
+keytool -keypasswd -alias releaseKey \
+        -keystore ~/.android-keystores/tv_kiosk-release.jks
+
+# then re-upload, since the file changed
+base64 -i ~/.android-keystores/tv_kiosk-release.jks | tr -d '\n' \
+  | gh secret set KIOSK_KEYSTORE_BASE64
+gh secret set KIOSK_KEYSTORE_PASSWORD   # enter the new password
+gh secret set KIOSK_KEY_PASSWORD
+```
+
+Rotating the password is safe. Replacing the *keystore* is not — the signing
+identity is what installs have to keep matching.
+
+### Local builds
+
+`app/build.gradle.kts` wires up a signing config only when `KIOSK_KEYSTORE_FILE`
+points at a file that exists, so local builds and unsigned CI builds keep working
+without it. To build signed locally:
+
+```bash
+export KIOSK_KEYSTORE_FILE="$HOME/.android-keystores/tv_kiosk-release.jks"
+export KIOSK_KEYSTORE_PASSWORD='…'
+export KIOSK_KEY_ALIAS=releaseKey
+export KIOSK_KEY_PASSWORD='…'
+./gradlew :app:assembleRelease -PkioskVersionName=v1.0.0
+```
+
+A signed build produces `app-release.apk`; an unsigned one produces
+`app-release-unsigned.apk`. Verify with
+`apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk`.
 
 ## What a run does
 
