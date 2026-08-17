@@ -76,8 +76,10 @@ class InputRouter(
         }
         if (press.eventTime - backDownAt >= longPressMs) {
             backPolicy.onLongBack()
-        } else {
-            backPolicy.onShortBack()
+        } else if (backPolicy.onShortBack()) {
+            // A history move is a navigation the viewer is waiting on, exactly like
+            // a click, and on this site it is just as slow to repaint.
+            onActivated()
         }
         return true
     }

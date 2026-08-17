@@ -24,7 +24,19 @@ object AppConfig {
             "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
     const val BACK_DOUBLE_TAP_WINDOW_MS = 2_000L
-    const val LOAD_TIMEOUT_MS = 20_000L
+
+    /**
+     * How long a load may make *no* progress before it is called a failure.
+     *
+     * A stall window, not a total budget, and the difference is the whole point.
+     * This was a 20s ceiling on the entire load, and the target measured 18.6s to
+     * cross [SPLASH_DISMISS_PROGRESS] on this device — progress 79 at 14s, sitting
+     * there for 4s, then 100. A page that healthy has no business showing "Could
+     * not load", but it lost that race often enough to look like a connection
+     * problem. Any forward movement now rearms the clock, so only a genuinely
+     * stuck load fails.
+     */
+    const val LOAD_STALL_TIMEOUT_MS = 25_000L
 
     /**
      * Splash dismisses on progress, not onPageFinished: the target is a Next.js
@@ -153,6 +165,24 @@ object AppConfig {
      * short enough that it cannot hijack a page the viewer opens later.
      */
     const val NAV_CANCEL_GRACE_MS = 10_000L
+
+    /**
+     * How many pages the back/forward cache may hold.
+     *
+     * Enabling the cache took the repaint after one BACK from ~1.5s to under
+     * 0.4s, but the default depth is shallow: go three or four titles deep and the
+     * home page — the expensive one, 800 images and 4172px tall — has fallen out,
+     * so the last BACK re-renders it from scratch. That is the press that still
+     * felt broken.
+     *
+     * This is the memory knob. Each retained page keeps its DOM and JS heap alive
+     * on a device with 1.94 GB total, so if pressure returns this is the first
+     * number to lower.
+     */
+    const val BFCACHE_MAX_PAGES = 4
+
+    /** Long enough that browsing at a human pace does not expire the way home. */
+    const val BFCACHE_TIMEOUT_SECONDS = 600L
 
     /**
      * Deliberately longer than ViewConfiguration's 500ms.

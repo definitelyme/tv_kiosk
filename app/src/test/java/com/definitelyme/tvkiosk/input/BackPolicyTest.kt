@@ -1,6 +1,8 @@
 package com.definitelyme.tvkiosk.input
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BackPolicyTest {
@@ -14,7 +16,7 @@ class BackPolicyTest {
     @Test
     fun historyIsPreferredOverExiting() {
         page.back = true
-        policy().onShortBack()
+        assertTrue("a history move must be reported so the loader can appear", policy().onShortBack())
         assertEquals(1, page.goBackCalls)
         assertEquals(0, shell.exits)
         assertEquals(0, shell.warns)
@@ -23,7 +25,7 @@ class BackPolicyTest {
     @Test
     fun firstBackAtRootWarnsOnly() {
         page.back = false
-        policy().onShortBack()
+        assertFalse("a warning is not a navigation", policy().onShortBack())
         assertEquals(1, shell.warns)
         assertEquals(0, shell.exits)
     }

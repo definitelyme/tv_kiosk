@@ -53,6 +53,9 @@ class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
     /** Focus is handed to the page once per load, not on every progress tick. */
     private var pageFocused = false
 
+    /** Swallows the loader for the next navigation, when we caused it ourselves. */
+    private var suppressLoaderOnce = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -121,12 +124,19 @@ class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
             }
         }
 
+        // Every path to the error screen says why, in release too. Its cause used
+        // to be invisible, which is what made it look like a connection problem.
+        viewModel.onFailure = { reason -> Log.w(TAG, "error screen shown: $reason") }
+
         viewModel.onLoadStarted()
         val restored = savedInstanceState != null && host.restoreState(savedInstanceState)
         if (!restored) host.load(AppConfig.TARGET_URL)
     }
 
     private fun dp(value: Float) = value * resources.displayMetrics.density
+
+    /** One deliberate press worth of scroll, matching a normal cursor-edge nudge. */
+    private fun navScrollStep() = dp(AppConfig.CURSOR_STEP_BASE_DP)
 
     private fun reload() {
         pageFocused = false
@@ -211,12 +221,23 @@ class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
             return true
         }
 
-        // The navigation loader owns the remote while it is up. Queueing presses
-        // into a page that is still arriving is what turns one impatient tap into
-        // a burst of clicks landing on whatever finally renders.
+        // The navigation loader owns the remote while it is up, with two
+        // exceptions. Queueing clicks into a page that is still arriving is what
+        // turns one impatient tap into a burst landing on whatever finally
+        // renders — so OK and pointer movement are swallowed. Scrolling is not
+        // destructive and reading while you wait is reasonable, so UP/DOWN drive
+        // the page directly: a wheel at the pointer's existing position, which
+        // moves neither the cursor nor the hover.
         if (viewModel.uiState.value is KioskUiState.Navigating) {
-            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
-                if (event.action == KeyEvent.ACTION_UP) cancelNavigation()
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_BACK ->
+                    if (event.action == KeyEvent.ACTION_UP) cancelNavigation()
+
+                KeyEvent.KEYCODE_DPAD_UP ->
+                    if (event.action == KeyEvent.ACTION_DOWN) host.scrollBy(0f, -navScrollStep())
+
+                KeyEvent.KEYCODE_DPAD_DOWN ->
+                    if (event.action == KeyEvent.ACTION_DOWN) host.scrollBy(0f, navScrollStep())
             }
             return true
         }
@@ -257,13 +278,31 @@ class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
     }
 
     override fun onNavigationStarted() {
+        // A back we issued ourselves is not a press the viewer is waiting on, and
+        // showing the loader for it made the overlay reappear right after being
+        // cancelled — reported from the device.
+        if (suppressLoaderOnce) {
+            suppressLoaderOnce = false
+            return
+        }
         viewModel.onNavigationStarted()
     }
 
     override fun onNavigationCommitted() {
-        // True when the viewer cancelled this navigation before it committed and
-        // it landed anyway, which a client-side route change always does.
-        if (viewModel.onNavigationCommitted()) host.goBack()
+        // True when the viewer cancelled this navigation before it committed and it
+        // landed anyway, which a client-side route change always does.
+        if (!viewModel.onNavigationCommitted()) return
+
+        suppressLoaderOnce = true
+        // Posted, not called here. This runs inside the WebView's own commit
+        // callback, and navigating from within it re-enters the navigation
+        // machinery: on device the back was swallowed and the viewer ended up on
+        // the page they had just cancelled.
+        host.webViewPost { host.goBack() }
+    }
+
+    override fun onRouteRendered() {
+        viewModel.onRouteRendered()
     }
 
     override fun onMainFrameError() {

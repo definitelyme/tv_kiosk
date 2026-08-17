@@ -217,12 +217,36 @@ class InputRouterTest {
         assertEquals(0, activations)
     }
 
+    // BACK at the root warns instead of navigating, so there is nothing to wait on.
     @Test
-    fun arrowsAndBackAreNotActivations() {
+    fun arrowsAndAnUnnavigableBackAreNotActivations() {
+        page.back = false
         val r = router(initialMode = Mode.CURSOR)
         r.handleKey(down(keyRight, 0))
         r.handleKey(down(keyBack, 10))
         r.handleKey(up(keyBack, 60))
+        assertEquals(0, activations)
+    }
+
+    // A history move repaints as slowly as a click on this site — measured ~4.9s —
+    // so it needs the loader just as much.
+    @Test
+    fun aBackThatMovesHistoryIsAnActivation() {
+        page.back = true
+        val r = router(initialMode = Mode.CURSOR)
+        r.handleKey(down(keyBack, 0))
+        r.handleKey(up(keyBack, 100))
+        assertEquals(1, page.goBackCalls)
+        assertEquals(1, activations)
+    }
+
+    @Test
+    fun aLongBackIsNotAnActivation() {
+        page.back = true
+        val r = router()
+        r.handleKey(down(keyBack, 0))
+        r.handleKey(up(keyBack, 600))
+        assertEquals(1, shell.exits)
         assertEquals(0, activations)
     }
 

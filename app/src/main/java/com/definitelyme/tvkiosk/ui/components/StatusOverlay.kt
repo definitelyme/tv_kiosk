@@ -27,6 +27,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Button
@@ -53,10 +54,20 @@ fun StatusOverlay(
 ) {
     when (state) {
         is KioskUiState.Ready -> Unit
+        // The splash is opaque because there is nothing behind it yet.
         is KioskUiState.Loading -> LoadingOverlay(modifier)
-        // Same spinner, plus the way out. The overlay owns the remote while it is
-        // up, so it has to say how to dismiss it.
-        is KioskUiState.Navigating -> LoadingOverlay(modifier, cancellable = true)
+        // A navigation scrim is translucent: the page the viewer came from stays
+        // visible underneath, so the wait reads as "still here, working" rather
+        // than "gone". Plus the way out, since it owns the remote while up.
+        is KioskUiState.Navigating -> LoadingOverlay(
+            modifier = modifier,
+            cancellable = true,
+            scrimAlpha = 0.78f,
+            spinnerSize = 44.dp,
+            // No "Loading…" here. The spinner already says that, and the only line
+            // worth reading is the one telling you how to get out.
+            showLabel = false,
+        )
         is KioskUiState.Failed -> ErrorOverlay(state.kind, onRetry, modifier)
     }
 }
@@ -65,27 +76,32 @@ fun StatusOverlay(
 private fun LoadingOverlay(
     modifier: Modifier = Modifier,
     cancellable: Boolean = false,
+    scrimAlpha: Float = 1f,
+    spinnerSize: Dp = 64.dp,
+    showLabel: Boolean = true,
 ) {
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(KioskBackground),
+            .background(KioskBackground.copy(alpha = scrimAlpha)),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Spinner()
-        Text(
-            text = stringResource(R.string.loading),
-            color = KioskMuted,
-            fontSize = 22.sp,
-            modifier = Modifier.padding(top = 24.dp),
-        )
+        Spinner(size = spinnerSize)
+        if (showLabel) {
+            Text(
+                text = stringResource(R.string.loading),
+                color = KioskMuted,
+                fontSize = 22.sp,
+                modifier = Modifier.padding(top = 24.dp),
+            )
+        }
         if (cancellable) {
             Text(
                 text = stringResource(R.string.nav_cancel_hint),
                 color = KioskMuted,
                 fontSize = 16.sp,
-                modifier = Modifier.padding(top = 12.dp),
+                modifier = Modifier.padding(top = if (showLabel) 12.dp else 24.dp),
             )
         }
     }
@@ -141,7 +157,7 @@ private fun ErrorOverlay(
  * mean two design systems in the same tree.
  */
 @Composable
-private fun Spinner(modifier: Modifier = Modifier) {
+private fun Spinner(modifier: Modifier = Modifier, size: Dp = 64.dp) {
     val transition = rememberInfiniteTransition(label = "splash-spinner")
     val angle by transition.animateFloat(
         initialValue = 0f,
@@ -153,13 +169,15 @@ private fun Spinner(modifier: Modifier = Modifier) {
         label = "splash-spinner-angle",
     )
 
-    Canvas(modifier = modifier.size(64.dp)) {
+    Canvas(modifier = modifier.size(size)) {
         drawArc(
             color = KioskAccent,
             startAngle = angle,
             sweepAngle = 90f,
             useCenter = false,
-            style = Stroke(width = 5.dp.toPx(), cap = StrokeCap.Round),
+            // Scaled with the arc so the smaller navigation spinner keeps the same
+            // weight rather than looking like a thick ring.
+            style = Stroke(width = size.toPx() * 0.078f, cap = StrokeCap.Round),
         )
     }
 }

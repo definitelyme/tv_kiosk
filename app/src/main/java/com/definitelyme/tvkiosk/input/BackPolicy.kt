@@ -22,21 +22,27 @@ class BackPolicy(
      * that rule spent every first BACK press switching to a mode the viewer never
      * asked for, and page history was unreachable. Long-press OK is the mode
      * toggle; BACK means back.
+     *
+     * @return true when it actually moved through history, so the caller can put
+     *   up the navigation loader. Measured on device: the history move commits in
+     *   ~33ms but the site spends ~4.9s re-rendering the page it lands on, and with
+     *   nothing on screen to say so the press reads as ignored.
      */
-    fun onShortBack() {
+    fun onShortBack(): Boolean {
         if (page.canGoBack()) {
             page.goBack()
-            return
+            return true
         }
 
         val t = now()
         val previous = lastBackAt
         if (previous != null && t - previous <= doubleTapWindowMs) {
             shell.exit()
-            return
+            return false
         }
         lastBackAt = t
         shell.warnBeforeExit()
+        return false
     }
 
     /** Force exit, regardless of remaining history. */

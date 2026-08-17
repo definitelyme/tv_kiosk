@@ -68,6 +68,9 @@ class WebViewHost(
         /** That document committed, so history now points at it. */
         fun onNavigationCommitted()
 
+        /** A client-side route change has finished rendering. */
+        fun onRouteRendered()
+
         fun onMainFrameError()
 
         fun onFatal()
@@ -81,6 +84,9 @@ class WebViewHost(
     // but relying on that is a trap for whoever reorders these next.
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private var purgeChecked = false
+
+    /** When a load was last cancelled on purpose, so its abort is not called a failure. */
+    private var stoppedLoadAt = 0L
 
     private var web: WebView = build()
 
@@ -114,7 +120,18 @@ class WebViewHost(
 
     /** Abandons the in-flight load, leaving whatever is rendered in place. */
     fun stopLoading() {
+        stoppedLoadAt = SystemClock.uptimeMillis()
         web.stopLoading()
+    }
+
+    /**
+     * Queues work on the WebView's own message loop.
+     *
+     * For callers that need to navigate in response to a WebViewClient callback,
+     * which cannot be done from inside the callback itself.
+     */
+    fun webViewPost(action: () -> Unit) {
+        web.post(action)
     }
 
     fun requestPageFocus() {
@@ -138,7 +155,10 @@ class WebViewHost(
 
     override fun canGoBack(): Boolean = web.canGoBack()
 
-    override fun goBack() = web.goBack()
+    override fun goBack() {
+        web.goBack()
+        nudgeRedraw()
+    }
 
     override fun sendEnter() {
         val t = SystemClock.uptimeMillis()
@@ -365,9 +385,7 @@ class WebViewHost(
         // level: calling the setter unguarded throws UnsupportedOperationException.
         if (WebViewFeature.isFeatureSupported(WebViewFeature.BACK_FORWARD_CACHE)) {
             WebSettingsCompat.setBackForwardCacheEnabled(w.settings, true)
-            if (BuildConfig.DEBUG) {
-                Log.d(TAG, "bfcache enabled=${WebSettingsCompat.getBackForwardCacheEnabled(w.settings)}")
-            }
+            tuneBackForwardCache(w)
         } else if (BuildConfig.DEBUG) {
             Log.d(TAG, "bfcache UNSUPPORTED by this WebView build")
         }
@@ -398,6 +416,59 @@ class WebViewHost(
             Log.d(TAG, "WebView ${pkg?.packageName} ${pkg?.versionName}")
         }
         return w
+    }
+
+    /**
+     * Deepens the back/forward cache.
+     *
+     * The default depth is shallow enough that going a few titles deep evicts the
+     * home page, so the last BACK — the one that still felt broken — re-rendered
+     * the heaviest page in the app from scratch. Separately feature-gated from
+     * [WebViewFeature.BACK_FORWARD_CACHE]: a WebView can support the cache without
+     * exposing its settings.
+     *
+     * WrongConstant is suppressed because androidx.webkit 1.16.0 is inconsistent
+     * here: the settings getters carry
+     * `@RequiresFeature(BACK_FORWARD_CACHE_SETTINGS_EXPERIMENTAL_V3)`, but that
+     * constant — and `BACK_FORWARD_CACHE_SETTINGS` alongside it — is missing from
+     * `isFeatureSupported`'s own `@StringDef`, which lists only
+     * `BACK_FORWARD_CACHE`. The name the annotations demand is the one checked
+     * here; lint is objecting to the library's omission, not to this call.
+     */
+    @androidx.annotation.OptIn(WebSettingsCompat.ExperimentalBackForwardCacheSettings::class)
+    @SuppressLint("WrongConstant")
+    private fun tuneBackForwardCache(w: WebView) {
+        // Positive form, not an early return: lint's RequiresFeature check only
+        // recognises the guard when the calls sit inside the if.
+        if (WebViewFeature.isFeatureSupported(
+                WebViewFeature.BACK_FORWARD_CACHE_SETTINGS_EXPERIMENTAL_V3,
+            )
+        ) {
+            WebSettingsCompat.getBackForwardCacheSettings(w.settings).apply {
+                maxPagesInCache = AppConfig.BFCACHE_MAX_PAGES
+                timeoutSeconds = AppConfig.BFCACHE_TIMEOUT_SECONDS
+                if (BuildConfig.DEBUG) {
+                    Log.d(TAG, "bfcache on, maxPages=$maxPagesInCache timeout=${timeoutSeconds}s")
+                }
+            }
+        } else if (BuildConfig.DEBUG) {
+            Log.d(TAG, "bfcache on, settings UNSUPPORTED (default depth)")
+        }
+    }
+
+    /**
+     * Forces the WebView to draw after a history move.
+     *
+     * Reported on device: a BACK sometimes left the previous screen up "until I
+     * interact again with the remote". The navigation itself commits in ~30ms, so
+     * what is missing is a draw pass — the next arbitrary input event was
+     * supplying it. Invalidating directly, and again shortly after, gives the
+     * compositor the frames it was waiting for instead.
+     */
+    private fun nudgeRedraw() {
+        val target = web
+        target.invalidate()
+        target.postDelayed({ target.invalidate() }, REDRAW_NUDGE_MS)
     }
 
     private fun client() = object : WebViewClientCompat() {
@@ -440,6 +511,7 @@ class WebViewHost(
 
         override fun onPageFinished(view: WebView, url: String) {
             injectFocusVisibilityCss(view)
+            injectRouteReadyReporter(view)
             purgeImageCachesIfDue(view)
             if (BuildConfig.DEBUG) injectInputDiagnostics(view)
         }
@@ -452,6 +524,16 @@ class WebViewHost(
             // Without this guard a single failed ad or analytics request blanks
             // the whole app.
             if (!request.isForMainFrame) return
+
+            // A load we cancelled ourselves is not a failure. BACK-to-cancel calls
+            // stopLoading(), and Chromium reports the aborted main frame through
+            // this callback — which would answer a deliberate action with "Could
+            // not load. Check your connection."
+            val sinceStop = SystemClock.uptimeMillis() - stoppedLoadAt
+            if (stoppedLoadAt != 0L && sinceStop < ABORT_GRACE_MS) {
+                Log.d(TAG, "ignoring main-frame error ${sinceStop}ms after a deliberate stop")
+                return
+            }
 
             // Logged unconditionally, not behind DEBUG. This is the one callback
             // that decides to show the error screen, and it used to discard every
@@ -559,6 +641,15 @@ class WebViewHost(
         override fun getDefaultVideoPoster(): Bitmap? = createBitmap(1, 1)
 
         override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+            // Control flow, not logging: this is how a client-side route change
+            // reports that it has finished rendering. Handled before the DEBUG
+            // filter below, because the loader depends on it in release too.
+            if (consoleMessage.message().startsWith(ROUTE_READY_MARKER)) {
+                if (BuildConfig.DEBUG) Log.d(TAG, consoleMessage.message())
+                callbacks.onRouteRendered()
+                return true
+            }
+
             // The target emits hundreds of preload warnings per load, which
             // drown out anything worth reading. Errors and our own diagnostics
             // only.
@@ -741,6 +832,59 @@ class WebViewHost(
     }
 
     /**
+     * Reports from inside the page when a route change has finished rendering.
+     *
+     * Not debug-only, and not decoration: this is the signal that dismisses the
+     * navigation loader. Nothing the WebView itself offers works here. The target
+     * routes client-side, so `onPageStarted`/`onPageFinished` never fire for a card
+     * click or a BACK, `onProgressChanged` was measured emitting nothing at all for
+     * a popstate, and `postVisualStateCallback` reports on the DOM as it stands
+     * when called — which is the *old* route, before the framework re-renders.
+     *
+     * So the page is asked instead. Three consecutive animation frames with a
+     * stable element count means the framework has stopped mutating the DOM, which
+     * on this site lands within a frame or two of the content actually appearing.
+     * Reported over the console channel because it needs no JavaScript bridge, and
+     * a bridge is an injection surface this app has no other reason to open.
+     */
+    private fun injectRouteReadyReporter(view: WebView) {
+        val js = """
+            (function(){
+              if (window.__kioskRouteReady) return;
+              window.__kioskRouteReady = true;
+              var pending = 0;
+              function settle(tag){
+                var token = ++pending;
+                var last = -1, stable = 0, frames = 0;
+                function tick(){
+                  if (token !== pending) return;           // superseded by a newer move
+                  if (++frames > 900) { report(tag, 'frame-cap'); return; }
+                  var n = document.getElementsByTagName('*').length;
+                  if (n === last) stable++; else { stable = 0; last = n; }
+                  if (stable >= 3) { report(tag, n); return; }
+                  requestAnimationFrame(tick);
+                }
+                requestAnimationFrame(tick);
+              }
+              function report(tag, detail){
+                console.log('KIOSKREADY ' + tag + ' ' + location.pathname + ' ' + detail);
+              }
+              window.addEventListener('popstate', function(){ settle('popstate'); });
+              ['pushState','replaceState'].forEach(function(fn){
+                var orig = history[fn];
+                if (typeof orig !== 'function') return;
+                history[fn] = function(){
+                  var r = orig.apply(history, arguments);
+                  settle(fn);
+                  return r;
+                };
+              });
+            })();
+        """.trimIndent()
+        view.evaluateJavascript(js, null)
+    }
+
+    /**
      * Debug-only. Reports what the synthetic pointer actually lands on, which is
      * the only way to tell "the click never reached the DOM" apart from "the
      * click landed on something that does not navigate".
@@ -783,6 +927,12 @@ class WebViewHost(
     private companion object {
         const val TAG = "TvKiosk"
         const val CLICK_DURATION_MS = 50L
+
+        const val REDRAW_NUDGE_MS = 150L
+
+        /** Window in which an aborted main frame is attributed to our own stopLoading(). */
+        const val ABORT_GRACE_MS = 3_000L
+        const val ROUTE_READY_MARKER = "KIOSKREADY"
 
         const val PREFS = "tv_kiosk"
         const val KEY_LAST_PURGE = "last_image_cache_purge_ms"

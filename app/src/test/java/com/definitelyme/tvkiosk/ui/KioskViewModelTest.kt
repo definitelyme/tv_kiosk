@@ -20,7 +20,7 @@ class KioskViewModelTest {
     private val dispatcher = StandardTestDispatcher()
 
     private fun viewModel() = KioskViewModel(
-        loadTimeoutMs = 20_000L,
+        loadStallTimeoutMs = 25_000L,
         splashDismissProgress = 80,
         navLoaderShowDelayMs = 300L,
         navLoaderTimeoutMs = 25_000L,
@@ -77,7 +77,7 @@ class KioskViewModelTest {
     fun aLoadThatNeverProgressesTimesOut() = runTest(dispatcher) {
         val vm = viewModel()
         vm.onLoadStarted()
-        advanceTimeBy(20_001)
+        advanceTimeBy(25_001)
         assertEquals(KioskUiState.Failed(FailureKind.RETRYABLE), vm.uiState.value)
     }
 
@@ -110,7 +110,42 @@ class KioskViewModelTest {
         vm.onMainFrameError()
         vm.onLoadStarted()
         assertEquals(KioskUiState.Loading(0), vm.uiState.value)
-        advanceTimeBy(20_001)
+        advanceTimeBy(25_001)
+        assertEquals(KioskUiState.Failed(FailureKind.RETRYABLE), vm.uiState.value)
+    }
+
+    /**
+     * The bug this replaces. A total-load budget failed a page that was loading
+     * perfectly: the target measured 18.6s to cross the dismiss threshold against
+     * a 20s ceiling, so a marginally slower run showed "Could not load. Check your
+     * connection." while the connection was fine. Only silence is a failure now.
+     */
+    @Test
+    fun aSlowButSteadilyAdvancingLoadNeverFails() = runTest(dispatcher) {
+        val vm = viewModel()
+        vm.onLoadStarted()
+        // 60s of loading, well past any total budget, but never quiet for long
+        for (percent in 1..12) {
+            advanceTimeBy(5_000)
+            vm.onProgress(percent * 5)
+        }
+        assertEquals(KioskUiState.Loading(60), vm.uiState.value)
+        vm.onProgress(80)
+        assertEquals(KioskUiState.Ready, vm.uiState.value)
+    }
+
+    // A repeated value is not progress; the target re-emits the same number while
+    // genuinely stuck, and treating that as life would disarm the guard forever.
+    @Test
+    fun repeatingTheSameProgressStillTimesOut() = runTest(dispatcher) {
+        val vm = viewModel()
+        vm.onLoadStarted()
+        advanceTimeBy(5_000)
+        vm.onProgress(79)
+        repeat(6) {
+            advanceTimeBy(4_500)
+            vm.onProgress(79)
+        }
         assertEquals(KioskUiState.Failed(FailureKind.RETRYABLE), vm.uiState.value)
     }
 
@@ -153,19 +188,27 @@ class KioskViewModelTest {
         val vm = readyViewModel()
         vm.onNavigationStarted()
         advanceTimeBy(200)
-        vm.onProgress(90)
+        vm.onRouteRendered()
         advanceTimeBy(5_000)
         assertEquals(KioskUiState.Ready, vm.uiState.value)
     }
 
+    /**
+     * Progress must NOT dismiss the loader.
+     *
+     * Measured on device: the target emits progress 100 on its own, unrelated to
+     * any navigation. It cut the loader 7s after a press whose page had not even
+     * begun loading, and which took another 31s to arrive — handing back a stale
+     * screen, which is the whole problem the loader exists to solve.
+     */
     @Test
-    fun progressAtThresholdDismissesTheLoader() = runTest(dispatcher) {
+    fun progressDoesNotDismissTheLoader() = runTest(dispatcher) {
         val vm = readyViewModel()
         vm.onNavigationStarted()
         advanceTimeBy(301)
         assertEquals(KioskUiState.Navigating, vm.uiState.value)
-        vm.onProgress(80)
-        assertEquals(KioskUiState.Ready, vm.uiState.value)
+        vm.onProgress(100)
+        assertEquals(KioskUiState.Navigating, vm.uiState.value)
     }
 
     /**
@@ -329,6 +372,47 @@ class KioskViewModelTest {
     fun aCommitWithNothingOwedNeverAsksForBack() = runTest(dispatcher) {
         val vm = readyViewModel()
         assertFalse(vm.onNavigationCommitted())
+    }
+
+    /**
+     * The accurate dismissal signal. A client-side route change emits no progress
+     * at all, so without this the loader would sit until the 25s backstop.
+     */
+    @Test
+    fun theRenderedRouteDismissesTheLoader() = runTest(dispatcher) {
+        val vm = readyViewModel()
+        vm.onNavigationStarted()
+        advanceTimeBy(301)
+        assertEquals(KioskUiState.Navigating, vm.uiState.value)
+        vm.onRouteRendered()
+        assertEquals(KioskUiState.Ready, vm.uiState.value)
+    }
+
+    // The page renders routes constantly on its own; only a press we are tracking
+    // should be able to change state.
+    @Test
+    fun aRenderedRouteWithNothingInFlightChangesNothing() = runTest(dispatcher) {
+        val vm = viewModel()
+        vm.onLoadStarted()
+        vm.onRouteRendered()
+        assertEquals(KioskUiState.Loading(0), vm.uiState.value)
+    }
+
+    @Test
+    fun aRenderedRouteDoesNotClearAnError() = runTest(dispatcher) {
+        val vm = readyViewModel()
+        vm.onMainFrameError()
+        vm.onRouteRendered()
+        assertEquals(KioskUiState.Failed(FailureKind.RETRYABLE), vm.uiState.value)
+    }
+
+    @Test
+    fun theRenderedRouteDisarmsTheBackstop() = runTest(dispatcher) {
+        val vm = readyViewModel()
+        vm.onNavigationStarted()
+        vm.onRouteRendered()
+        advanceTimeBy(30_000)
+        assertEquals(KioskUiState.Ready, vm.uiState.value)
     }
 
     // Committing does not by itself dismiss the loader: the document has

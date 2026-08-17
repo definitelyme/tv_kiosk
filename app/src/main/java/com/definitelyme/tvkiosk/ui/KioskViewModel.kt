@@ -23,7 +23,7 @@ import kotlinx.coroutines.launch
  * the default ViewModel factory; the parameters exist for tests.
  */
 class KioskViewModel(
-    private val loadTimeoutMs: Long = AppConfig.LOAD_TIMEOUT_MS,
+    private val loadStallTimeoutMs: Long = AppConfig.LOAD_STALL_TIMEOUT_MS,
     private val splashDismissProgress: Int = AppConfig.SPLASH_DISMISS_PROGRESS,
     private val hintVisibleMs: Long = AppConfig.HINT_VISIBLE_MS,
     private val navLoaderShowDelayMs: Long = AppConfig.NAV_LOADER_SHOW_DELAY_MS,
@@ -51,6 +51,18 @@ class KioskViewModel(
     private var hintJob: Job? = null
     private var hintAlreadyShown = false
 
+    /** Highest progress this load has reached, so a stall can be told from a repeat. */
+    private var highestProgress = -1
+
+    /**
+     * Called whenever the error screen goes up.
+     *
+     * Every route to [KioskUiState.Failed] reports here, because a failure with no
+     * trace is what made this screen so hard to explain: it appeared, the network
+     * was demonstrably fine, and nothing anywhere said why.
+     */
+    var onFailure: (String) -> Unit = {}
+
     private var navShowJob: Job? = null
     private var navTimeoutJob: Job? = null
     private var navigationInFlight = false
@@ -64,10 +76,23 @@ class KioskViewModel(
     fun onLoadStarted() {
         _uiState.value = KioskUiState.Loading(0)
         clearNavigation()
+        highestProgress = -1
+        armStallTimeout()
+    }
+
+    /**
+     * Fails the load only if it goes quiet, and is rearmed by any forward progress.
+     *
+     * Timing the whole load instead is what produced "Could not load" on a page
+     * that was fine: the target needed 18.6s to cross the dismiss threshold against
+     * a 20s total budget, so a slightly slower run failed for no reason.
+     */
+    private fun armStallTimeout() {
         timeoutJob?.cancel()
         timeoutJob = viewModelScope.launch {
-            delay(loadTimeoutMs)
+            delay(loadStallTimeoutMs)
             _uiState.value = KioskUiState.Failed(FailureKind.RETRYABLE)
+            onFailure("load made no progress for ${loadStallTimeoutMs}ms")
         }
     }
 
@@ -81,7 +106,12 @@ class KioskViewModel(
             // Letting that clear the error would flash the site back into view.
             _uiState.value is KioskUiState.Failed -> Unit
 
-            percent >= splashDismissProgress -> {
+            // Progress dismisses the splash and nothing else. It must not dismiss
+            // the navigation loader: the target emits progress 100 spontaneously,
+            // unrelated to any navigation — measured cutting the loader short 7s
+            // after a press whose page had not begun loading, and which then took
+            // another 31s to arrive. [onRouteRendered] is the honest signal.
+            _uiState.value is KioskUiState.Loading && percent >= splashDismissProgress -> {
                 timeoutJob?.cancel()
                 clearNavigation()
                 _uiState.value = KioskUiState.Ready
@@ -91,8 +121,16 @@ class KioskViewModel(
             // Only advance the splash. Progress below the threshold says nothing
             // useful about a navigation, and re-showing the splash for an in-page
             // SPA navigation that drops progress to 0 would be a flicker.
-            _uiState.value is KioskUiState.Loading ->
+            _uiState.value is KioskUiState.Loading -> {
+                // Forward movement proves the load is alive, so give it another
+                // full stall window. Only a rise counts: the target re-emits the
+                // same value repeatedly and that says nothing.
+                if (percent > highestProgress) {
+                    highestProgress = percent
+                    armStallTimeout()
+                }
                 _uiState.value = KioskUiState.Loading(percent)
+            }
         }
     }
 
@@ -185,16 +223,30 @@ class KioskViewModel(
         return committed
     }
 
+    /**
+     * The page finished rendering whatever the viewer asked for.
+     *
+     * The accurate dismissal signal for the loader. Progress cannot serve here:
+     * a client-side route change emits none at all.
+     */
+    fun onRouteRendered() {
+        if (!navigationInFlight) return
+        clearNavigation()
+        _uiState.value = KioskUiState.Ready
+    }
+
     fun onMainFrameError() {
         timeoutJob?.cancel()
         clearNavigation()
         _uiState.value = KioskUiState.Failed(FailureKind.RETRYABLE)
+        onFailure("main-frame load error")
     }
 
     fun onFatal() {
         timeoutJob?.cancel()
         clearNavigation()
         _uiState.value = KioskUiState.Failed(FailureKind.FATAL)
+        onFailure("renderer died past the recovery limit")
     }
 
     private fun clearNavigation() {
