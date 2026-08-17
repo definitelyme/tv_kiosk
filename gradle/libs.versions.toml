@@ -1,0 +1,47 @@
+[versions]
+# Toolchain. AGP 8.13.x is the line the installed Android Studio 2025.2
+# supports; AGP 9.x drops the standalone Kotlin plugin for built-in Kotlin and
+# needs a 2026.x IDE, so it is deliberately not used.
+#
+# The AndroidX versions below are the last ones that build against
+# compileSdk 36. The August-2026 line (Compose 1.12.x, core 1.19.x,
+# lifecycle 2.11.x) requires AGP 9.1+ and compileSdk 37 — moving to it means
+# moving all four of those at once, not one at a time.
+agp = "8.13.2"
+kotlin = "2.3.0"
+
+# AndroidX / Compose — the June 2026 line.
+activityCompose = "1.12.4"
+composeBom = "2026.06.01" # -> Compose 1.11.4
+coreKtx = "1.18.0"
+lifecycle = "2.10.0"
+tvMaterial = "1.1.0"
+webkit = "1.16.0"
+
+# Test
+coroutinesTest = "1.11.0"
+junit = "4.13.2"
+
+[libraries]
+androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
+androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
+androidx-lifecycle-runtime-compose = { group = "androidx.lifecycle", name = "lifecycle-runtime-compose", version.ref = "lifecycle" }
+androidx-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecycle-runtime-ktx", version.ref = "lifecycle" }
+androidx-lifecycle-viewmodel-compose = { group = "androidx.lifecycle", name = "lifecycle-viewmodel-compose", version.ref = "lifecycle" }
+androidx-webkit = { group = "androidx.webkit", name = "webkit", version.ref = "webkit" }
+
+androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
+androidx-compose-foundation = { group = "androidx.compose.foundation", name = "foundation" }
+androidx-compose-ui = { group = "androidx.compose.ui", name = "ui" }
+androidx-compose-ui-graphics = { group = "androidx.compose.ui", name = "ui-graphics" }
+androidx-compose-ui-tooling = { group = "androidx.compose.ui", name = "ui-tooling" }
+androidx-compose-ui-tooling-preview = { group = "androidx.compose.ui", name = "ui-tooling-preview" }
+androidx-tv-material = { group = "androidx.tv", name = "tv-material", version.ref = "tvMaterial" }
+
+junit = { group = "junit", name = "junit", version.ref = "junit" }
+kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "coroutinesTest" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

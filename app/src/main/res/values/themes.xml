@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+        Deliberately a bare platform theme, not an AppCompat or Material
+        Components one: the UI is Compose, so the XML theme only has to supply a
+        dark window background that does not flash white before first frame.
+
+        Fullscreen is handled at runtime by WindowInsetsControllerCompat rather
+        than by a *.Fullscreen theme parent, which is the current guidance and
+        the only approach that behaves under targetSdk 36 edge-to-edge.
+    -->
+    <style name="Theme.TvKiosk" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/kiosk_background</item>
+        <item name="android:colorBackground">@color/kiosk_background</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

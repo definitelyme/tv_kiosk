@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Leanback launcher banner. The launcher expects a 320x180 landscape asset;
+     a vector layer-list scales to every density without shipping PNGs. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@color/kiosk_background" />
+        </shape>
+    </item>
+    <item
+        android:bottom="18dp"
+        android:left="18dp"
+        android:right="18dp"
+        android:top="18dp">
+        <shape android:shape="rectangle">
+            <solid android:color="@color/kiosk_accent" />
+            <corners android:radius="4dp" />
+        </shape>
+    </item>
+</layer-list>
