@@ -23,17 +23,24 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
+import androidx.core.content.edit
 import androidx.core.graphics.createBitmap
+import androidx.webkit.ServiceWorkerClientCompat
+import androidx.webkit.ServiceWorkerControllerCompat
 import androidx.webkit.WebResourceErrorCompat
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewClientCompat
 import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.definitelyme.tvkiosk.AppConfig
 import com.definitelyme.tvkiosk.BuildConfig
 import com.definitelyme.tvkiosk.input.PageActions
 import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.roundToInt
 import kotlin.math.sign
 
 /**
@@ -55,6 +62,12 @@ class WebViewHost(
     interface Callbacks {
         fun onProgress(percent: Int)
 
+        /** A new main-frame document has begun loading. */
+        fun onNavigationStarted()
+
+        /** That document committed, so history now points at it. */
+        fun onNavigationCommitted()
+
         fun onMainFrameError()
 
         fun onFatal()
@@ -63,9 +76,30 @@ class WebViewHost(
         fun onFullscreen(view: View?)
     }
 
+    // Declared before `web`, because build() installs the client whose
+    // onPageFinished reads both. The callback only fires long after construction,
+    // but relying on that is a trap for whoever reorders these next.
+    private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private var purgeChecked = false
+
     private var web: WebView = build()
-    private var lastKnownUrl: String = AppConfig.TARGET_URL
+
+    /** Last URL the WebView committed to, successful or not. */
+    private var committedUrl: String = AppConfig.TARGET_URL
+
+    /**
+     * Last URL that actually loaded, which is the only safe thing to restore
+     * after a renderer death. Promoting every commit here meant a URL that failed
+     * immediately afterwards became the recovery target, so a crash restored the
+     * broken page instead of the last working one.
+     */
+    private var lastGoodUrl: String = AppConfig.TARGET_URL
+
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+
+    init {
+        installServiceWorkerInterception()
+    }
 
     private val recoveries = RecoveryTracker(
         maxRecoveries = AppConfig.MAX_RECOVERIES,
@@ -74,8 +108,13 @@ class WebViewHost(
     )
 
     fun load(url: String) {
-        lastKnownUrl = url
+        committedUrl = url
         web.loadUrl(url)
+    }
+
+    /** Abandons the in-flight load, leaving whatever is rendered in place. */
+    fun stopLoading() {
+        web.stopLoading()
     }
 
     fun requestPageFocus() {
@@ -170,10 +209,11 @@ class WebViewHost(
         // vscroll pushes the page toward its end.
         val stepX = -sign(dx)
         val stepY = -sign(dy)
-        val overshoot = max(abs(dx), abs(dy))
-        val notches = (overshoot / AppConfig.SCROLL_OVERSHOOT_PX_PER_NOTCH)
-            .roundToInt()
-            .coerceIn(1, AppConfig.MAX_SCROLL_NOTCHES)
+        val notches = ScrollRules.notches(
+            overshootPx = max(abs(dx), abs(dy)),
+            pxPerNotch = AppConfig.SCROLL_OVERSHOOT_PX_PER_NOTCH,
+            maxNotches = AppConfig.MAX_SCROLL_NOTCHES,
+        )
 
         repeat(notches) {
             val t = SystemClock.uptimeMillis()
@@ -264,6 +304,13 @@ class WebViewHost(
     }
 
     fun destroy() {
+        // The service worker client is process-global and closes over this host,
+        // so it has to be dropped or it keeps the Activity alive.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE) &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_SHOULD_INTERCEPT_REQUEST)
+        ) {
+            ServiceWorkerControllerCompat.getInstance().setServiceWorkerClient(null)
+        }
         container.removeView(web) // must precede destroy() or the Activity leaks
         web.destroy()
     }
@@ -306,6 +353,23 @@ class WebViewHost(
             // Nothing here should ever read the filesystem.
             allowFileAccess = false
             allowContentAccess = false
+        }
+
+        // WebView ships with the back/forward cache OFF, which is why BACK felt
+        // broken: the site does full document navigations, so a BACK re-ran the
+        // whole Next.js client render and took ~1.5s to repaint — long enough
+        // that a viewer reads it as a dead button and presses again. With bfcache
+        // on, a page already visited is restored from memory instead.
+        //
+        // Feature-gated because it is the WebView build that decides, not the SDK
+        // level: calling the setter unguarded throws UnsupportedOperationException.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.BACK_FORWARD_CACHE)) {
+            WebSettingsCompat.setBackForwardCacheEnabled(w.settings, true)
+            if (BuildConfig.DEBUG) {
+                Log.d(TAG, "bfcache enabled=${WebSettingsCompat.getBackForwardCacheEnabled(w.settings)}")
+            }
+        } else if (BuildConfig.DEBUG) {
+            Log.d(TAG, "bfcache UNSUPPORTED by this WebView build")
         }
 
         CookieManager.getInstance().apply {
@@ -358,26 +422,25 @@ class WebViewHost(
         override fun shouldInterceptRequest(
             view: WebView,
             request: WebResourceRequest,
-        ): WebResourceResponse? {
-            val host = request.url.host.orEmpty()
-            if (host in AppConfig.BLOCKED_HOSTS) {
-                return WebResourceResponse(
-                    "text/plain",
-                    "utf-8",
-                    ByteArrayInputStream(ByteArray(0)),
-                )
-            }
-            return null
+        ): WebResourceResponse? = interceptRequest(request)
+
+        override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+            if (BuildConfig.DEBUG) Log.d(TAG, "nav started: $url")
+            callbacks.onNavigationStarted()
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
             // Recorded on every commit because a dead WebView cannot be queried.
-            lastKnownUrl = url
+            // Committed, NOT yet known-good: this fires for a URL that is about to
+            // fail too, and recovery must never restore a broken page.
+            committedUrl = url
+            callbacks.onNavigationCommitted()
             if (BuildConfig.DEBUG) Log.d(TAG, "history -> $url")
         }
 
         override fun onPageFinished(view: WebView, url: String) {
             injectFocusVisibilityCss(view)
+            purgeImageCachesIfDue(view)
             if (BuildConfig.DEBUG) injectInputDiagnostics(view)
         }
 
@@ -389,6 +452,30 @@ class WebViewHost(
             // Without this guard a single failed ad or analytics request blanks
             // the whole app.
             if (!request.isForMainFrame) return
+
+            // Logged unconditionally, not behind DEBUG. This is the one callback
+            // that decides to show the error screen, and it used to discard every
+            // detail — leaving "Could not load" with no way to tell a DNS failure
+            // from a timeout from a blocked navigation.
+            //
+            // Both getters are feature-gated and throw on WebViews that predate
+            // them, which is why they are read defensively rather than inlined.
+            val code = if (
+                WebViewFeature.isFeatureSupported(WebViewFeature.WEB_RESOURCE_ERROR_GET_CODE)
+            ) {
+                error.errorCode.toString()
+            } else {
+                "?"
+            }
+            val description = if (
+                WebViewFeature.isFeatureSupported(WebViewFeature.WEB_RESOURCE_ERROR_GET_DESCRIPTION)
+            ) {
+                error.description.toString()
+            } else {
+                "?"
+            }
+            Log.w(TAG, "main-frame error $code ($description) on ${request.url}")
+
             callbacks.onMainFrameError()
         }
 
@@ -416,7 +503,19 @@ class WebViewHost(
     private fun chrome() = object : WebChromeClient() {
 
         override fun onProgressChanged(view: WebView, newProgress: Int) {
+            if (BuildConfig.DEBUG) Log.d(TAG, "progress $newProgress")
             callbacks.onProgress(newProgress)
+            // Progress, not onPageFinished. Hanging the purge on "finished"
+            // measured as it being skipped altogether on a launch: this is a
+            // Next.js app and that callback arrives many seconds late, or not at
+            // all. Progress at this threshold already means a live document, which
+            // is all evaluateJavascript needs. onPageFinished stays as a backstop
+            // and purgeChecked keeps it to one run either way.
+            if (newProgress >= AppConfig.SPLASH_DISMISS_PROGRESS) {
+                // The page got far enough to be worth restoring after a crash.
+                lastGoodUrl = committedUrl
+                purgeImageCachesIfDue(view)
+            }
         }
 
         // Returning false denies the popup outright.
@@ -474,6 +573,146 @@ class WebViewHost(
     }
 
     /**
+     * Host blocking and the image cap, for requests from any origin inside the app.
+     *
+     * Shared by the page's [WebViewClientCompat] and the process-wide service
+     * worker client, because the target's worker routes a large share of its own
+     * image traffic. Measured: 70 of 235 image requests were served by the worker,
+     * including all 34 of the 3840x2160 backdrops. Those never reach the page
+     * client at all, so capping only there left the worst offenders untouched.
+     */
+    private fun interceptRequest(request: WebResourceRequest): WebResourceResponse? {
+        val host = request.url.host.orEmpty()
+        if (host in AppConfig.BLOCKED_HOSTS) {
+            if (BuildConfig.DEBUG) Log.d(TAG, "blocked host: ${request.url}")
+            return WebResourceResponse(
+                "text/plain",
+                "utf-8",
+                ByteArrayInputStream(ByteArray(0)),
+            )
+        }
+        return downscaledImage(request)
+    }
+
+    /**
+     * Applies [interceptRequest] to fetches the service worker makes itself.
+     *
+     * The controller is process-global rather than per-WebView, so this installs
+     * once and is cleared in [destroy] — the client closes over this host, and
+     * leaving it registered would outlive the Activity.
+     */
+    private fun installServiceWorkerInterception() {
+        // Both features, and checked inline: getInstance() is gated by BASIC_USAGE
+        // and the client setter by SHOULD_INTERCEPT_REQUEST.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_BASIC_USAGE) &&
+            WebViewFeature.isFeatureSupported(WebViewFeature.SERVICE_WORKER_SHOULD_INTERCEPT_REQUEST)
+        ) {
+            ServiceWorkerControllerCompat.getInstance().setServiceWorkerClient(
+                object : ServiceWorkerClientCompat() {
+                    override fun shouldInterceptRequest(
+                        request: WebResourceRequest,
+                    ): WebResourceResponse? = interceptRequest(request)
+                },
+            )
+            if (BuildConfig.DEBUG) Log.d(TAG, "service-worker interception installed")
+        } else if (BuildConfig.DEBUG) {
+            Log.d(TAG, "service-worker interception UNSUPPORTED")
+        }
+    }
+
+    /**
+     * Throws away cached copies of the site's images when the schedule says so.
+     *
+     * Needed because [ImageRules] only reaches requests that hit the network.
+     * The target registers a service worker, and a hit in its Cache Storage never
+     * reaches `shouldInterceptRequest` — so pre-cap full-size images survive
+     * there indefinitely. Script is the only way to reach Cache Storage, which is
+     * why this runs from `onPageFinished` rather than at construction.
+     *
+     * Runs at most once per WebView. The page that triggers it keeps whatever it
+     * already loaded; the cap takes hold from the next navigation.
+     */
+    private fun purgeImageCachesIfDue(view: WebView) {
+        if (purgeChecked) return
+        purgeChecked = true
+
+        val stored = prefs.getLong(KEY_LAST_PURGE, NEVER)
+        val now = System.currentTimeMillis()
+        val due = CachePurgeRules.shouldPurge(
+            nowMs = now,
+            lastPurgeMs = stored.takeIf { it != NEVER },
+            intervalMs = AppConfig.IMAGE_CACHE_PURGE_INTERVAL_MS,
+        )
+        if (!due) return
+
+        prefs.edit { putLong(KEY_LAST_PURGE, now) }
+        // The HTTP cache is reachable from here; Cache Storage is not.
+        view.clearCache(true)
+        view.evaluateJavascript(PURGE_IMAGE_CACHES_JS, null)
+        if (BuildConfig.DEBUG) Log.d(TAG, "purged image caches (last=$stored now=$now)")
+    }
+
+    /**
+     * Refetches an oversized proxy image at a capped width.
+     *
+     * The bytes are streamed through this process rather than redirected: the
+     * framework explicitly does not support returning a 3xx from
+     * `shouldInterceptRequest`, so a redirect is not available. This runs on a
+     * WebView background thread, where blocking IO is legal — never move it to
+     * the main thread.
+     *
+     * Every failure path returns null, which makes Chromium load the original
+     * itself. A broken proxy costs memory, not images.
+     */
+    private fun downscaledImage(request: WebResourceRequest): WebResourceResponse? {
+        if (!request.method.equals("GET", ignoreCase = true)) return null
+        val capped = ImageRules.cappedImageUrl(
+            request.url.toString(),
+            AppConfig.MAX_IMAGE_WIDTH_PX,
+        ) ?: return null
+
+        if (BuildConfig.DEBUG) Log.d(TAG, "capping image ${request.url.toString().takeLast(72)}")
+
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL(capped).openConnection() as HttpURLConnection).apply {
+                connectTimeout = AppConfig.IMAGE_FETCH_TIMEOUT_MS
+                readTimeout = AppConfig.IMAGE_FETCH_TIMEOUT_MS
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", AppConfig.DESKTOP_UA)
+                setRequestProperty("Accept", "image/webp,image/*,*/*;q=0.8")
+            }
+            val status = connection.responseCode
+            if (status !in 200..299) {
+                connection.disconnect()
+                null
+            } else {
+                WebResourceResponse(
+                    // Strip any "; charset=" the proxy appends; WebView wants the
+                    // bare MIME type here.
+                    connection.contentType?.substringBefore(';')?.trim() ?: "image/webp",
+                    // Character encoding, not content encoding. Meaningless for an
+                    // image, and HttpURLConnection already un-gzips the stream.
+                    null,
+                    status,
+                    connection.responseMessage?.takeIf { it.isNotBlank() } ?: "OK",
+                    // Let Chromium cache these, or a scroll refetches through us
+                    // on every pass.
+                    mapOf(
+                        "Cache-Control" to "public, max-age=86400",
+                        "Access-Control-Allow-Origin" to "*",
+                    ),
+                    connection.inputStream,
+                )
+            }
+        } catch (e: IOException) {
+            connection?.disconnect()
+            if (BuildConfig.DEBUG) Log.d(TAG, "image cap failed, passing through: $e")
+            null
+        }
+    }
+
+    /**
      * Default focus rings are 1-2px and frequently invisible across a room.
      * This runs in the top frame regardless of its origin; cross-origin child
      * frames are unreachable and keep their own styling.
@@ -482,6 +721,12 @@ class WebViewHost(
         val js = """
             (function(){
               if (document.getElementById('__kiosk_focus_css')) return;
+              // onPageFinished can land while the document is being replaced, and
+              // head is null then. Measured as "Cannot read properties of null
+              // (reading 'appendChild')" on the device, which silently cost the
+              // focus ring for that load.
+              var head = document.head || document.getElementsByTagName('head')[0];
+              if (!head) return;
               var s = document.createElement('style');
               s.id = '__kiosk_focus_css';
               s.textContent =
@@ -489,7 +734,7 @@ class WebViewHost(
                 '  outline: 4px solid #22d3ee !important;' +
                 '  outline-offset: 3px !important;' +
                 '}';
-              document.head.appendChild(s);
+              head.appendChild(s);
             })();
         """.trimIndent()
         view.evaluateJavascript(js, null)
@@ -527,7 +772,7 @@ class WebViewHost(
     }
 
     private fun rebuild() {
-        val restoreTo = lastKnownUrl
+        val restoreTo = lastGoodUrl
         container.removeView(web)
         web.destroy()
         web = build()
@@ -538,5 +783,31 @@ class WebViewHost(
     private companion object {
         const val TAG = "TvKiosk"
         const val CLICK_DURATION_MS = 50L
+
+        const val PREFS = "tv_kiosk"
+        const val KEY_LAST_PURGE = "last_image_cache_purge_ms"
+        const val NEVER = -1L
+
+        /**
+         * Deletes only the image-proxy entries. The worker's other caches hold the
+         * app shell and route payloads; dropping those would cost a cold start of
+         * the whole site for no memory benefit.
+         */
+        val PURGE_IMAGE_CACHES_JS = """
+            (function(){
+              if (!window.caches) return;
+              caches.keys().then(function(names){
+                names.forEach(function(n){
+                  caches.open(n).then(function(c){
+                    c.keys().then(function(reqs){
+                      reqs.forEach(function(r){
+                        if (r.url.indexOf('wsrv.nl') !== -1) c.delete(r);
+                      });
+                    });
+                  });
+                });
+              });
+            })();
+        """.trimIndent()
     }
 }

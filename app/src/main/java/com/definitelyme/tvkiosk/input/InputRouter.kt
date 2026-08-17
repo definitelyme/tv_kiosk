@@ -19,6 +19,15 @@ class InputRouter(
     private val backPolicy: BackPolicy,
     private val longPressMs: Long,
     initialMode: Mode = Mode.FOCUS,
+    /**
+     * Fired when a short OK press activates something on the page.
+     *
+     * The only immediate, reliable signal that the viewer asked for something.
+     * Measured on the target, a card click commits its navigation anywhere from
+     * 3.4s to 38.8s later and emits no progress until after that commit, so
+     * nothing the WebView reports can be used to acknowledge the press in time.
+     */
+    private val onActivated: () -> Unit = {},
     private val onModeChanged: (Mode) -> Unit,
 ) {
     var mode: Mode = initialMode
@@ -52,8 +61,10 @@ class InputRouter(
             setMode(if (mode == Mode.FOCUS) Mode.CURSOR else Mode.FOCUS)
         } else if (mode == Mode.CURSOR) {
             cursor.clickAtPointer()
+            onActivated()
         } else {
             page.sendEnter()
+            onActivated()
         }
         return true
     }
@@ -65,8 +76,8 @@ class InputRouter(
         }
         if (press.eventTime - backDownAt >= longPressMs) {
             backPolicy.onLongBack()
-        } else if (backPolicy.onShortBack(mode)) {
-            setMode(Mode.FOCUS)
+        } else {
+            backPolicy.onShortBack()
         }
         return true
     }

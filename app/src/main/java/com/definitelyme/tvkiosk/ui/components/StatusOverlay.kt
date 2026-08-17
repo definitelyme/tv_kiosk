@@ -54,12 +54,18 @@ fun StatusOverlay(
     when (state) {
         is KioskUiState.Ready -> Unit
         is KioskUiState.Loading -> LoadingOverlay(modifier)
+        // Same spinner, plus the way out. The overlay owns the remote while it is
+        // up, so it has to say how to dismiss it.
+        is KioskUiState.Navigating -> LoadingOverlay(modifier, cancellable = true)
         is KioskUiState.Failed -> ErrorOverlay(state.kind, onRetry, modifier)
     }
 }
 
 @Composable
-private fun LoadingOverlay(modifier: Modifier = Modifier) {
+private fun LoadingOverlay(
+    modifier: Modifier = Modifier,
+    cancellable: Boolean = false,
+) {
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -74,6 +80,14 @@ private fun LoadingOverlay(modifier: Modifier = Modifier) {
             fontSize = 22.sp,
             modifier = Modifier.padding(top = 24.dp),
         )
+        if (cancellable) {
+            Text(
+                text = stringResource(R.string.nav_cancel_hint),
+                color = KioskMuted,
+                fontSize = 16.sp,
+                modifier = Modifier.padding(top = 12.dp),
+            )
+        }
     }
 }
 

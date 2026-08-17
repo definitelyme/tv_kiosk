@@ -26,6 +26,9 @@ class KioskViewModel(
     private val loadTimeoutMs: Long = AppConfig.LOAD_TIMEOUT_MS,
     private val splashDismissProgress: Int = AppConfig.SPLASH_DISMISS_PROGRESS,
     private val hintVisibleMs: Long = AppConfig.HINT_VISIBLE_MS,
+    private val navLoaderShowDelayMs: Long = AppConfig.NAV_LOADER_SHOW_DELAY_MS,
+    private val navLoaderTimeoutMs: Long = AppConfig.NAV_LOADER_TIMEOUT_MS,
+    private val cancelGraceMs: Long = AppConfig.NAV_CANCEL_GRACE_MS,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow<KioskUiState>(KioskUiState.Loading(0))
@@ -48,9 +51,19 @@ class KioskViewModel(
     private var hintJob: Job? = null
     private var hintAlreadyShown = false
 
+    private var navShowJob: Job? = null
+    private var navTimeoutJob: Job? = null
+    private var navigationInFlight = false
+    private var navigationCommitted = false
+
+    /** A cancel is owed: the viewer backed out before the navigation committed. */
+    private var cancelPending = false
+    private var cancelGraceJob: Job? = null
+
     /** Call whenever a load is kicked off, including retries. Arms the timeout. */
     fun onLoadStarted() {
         _uiState.value = KioskUiState.Loading(0)
+        clearNavigation()
         timeoutJob?.cancel()
         timeoutJob = viewModelScope.launch {
             delay(loadTimeoutMs)
@@ -70,25 +83,125 @@ class KioskViewModel(
 
             percent >= splashDismissProgress -> {
                 timeoutJob?.cancel()
+                clearNavigation()
                 _uiState.value = KioskUiState.Ready
                 showHintOnce()
             }
 
-            // Only advance the splash. An in-page SPA navigation drops progress
-            // back to 0, and re-showing the splash for that would be a flicker.
+            // Only advance the splash. Progress below the threshold says nothing
+            // useful about a navigation, and re-showing the splash for an in-page
+            // SPA navigation that drops progress to 0 would be a flicker.
             _uiState.value is KioskUiState.Loading ->
                 _uiState.value = KioskUiState.Loading(percent)
         }
     }
 
+    /**
+     * A new page has begun loading from one the viewer was already using.
+     *
+     * Shown only after [navLoaderShowDelayMs], because most navigations finish
+     * quickly and an overlay that blinks on every press is worse than none.
+     */
+    fun onNavigationStarted() {
+        // The splash and the error screen are already full-screen and already own
+        // the remote. Fullscreen video is its own surface and must not be covered.
+        if (_uiState.value !is KioskUiState.Ready) return
+        if (_fullscreen.value) return
+
+        // A fresh press means the viewer wants to go somewhere, so any cancel
+        // still owed from an earlier press is void.
+        cancelPending = false
+        cancelGraceJob?.cancel()
+
+        clearNavigation()
+        navigationInFlight = true
+
+        navShowJob = viewModelScope.launch {
+            delay(navLoaderShowDelayMs)
+            if (navigationInFlight) _uiState.value = KioskUiState.Navigating
+        }
+        // Hard ceiling. The loader blocks input, so a navigation that never
+        // reports progress — a click that opened a modal, a stalled request —
+        // must not be able to trap the viewer behind it.
+        navTimeoutJob = viewModelScope.launch {
+            delay(navLoaderTimeoutMs)
+            if (navigationInFlight) {
+                clearNavigation()
+                _uiState.value = KioskUiState.Ready
+            }
+        }
+    }
+
+    /**
+     * The navigation committed, so history now points at the new page.
+     *
+     * Deliberately does not dismiss the loader: the document has committed but
+     * client-side render still follows, and that is the window the loader exists
+     * to cover.
+     *
+     * @return true when the caller should step history back, because the viewer
+     *   cancelled this navigation before it committed and it landed anyway.
+     */
+    fun onNavigationCommitted(): Boolean {
+        if (navigationInFlight) {
+            navigationCommitted = true
+            return false
+        }
+        if (cancelPending) {
+            cancelPending = false
+            cancelGraceJob?.cancel()
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Abandons the in-flight navigation.
+     *
+     * @return true when the caller should step history back immediately, because
+     *   the new page already committed and staying would leave the viewer on it.
+     *
+     * When it had not yet committed the cancel cannot be enforced up front: the
+     * target's card clicks are client-side route changes, and `stopLoading()` does
+     * not abort those — measured, the page still arrived after a cancel. So the
+     * intent is remembered and honoured when the commit lands, which is what makes
+     * BACK actually mean "put me back where I was".
+     */
+    fun cancelNavigation(): Boolean {
+        if (!navigationInFlight) return false
+        val committed = navigationCommitted
+        clearNavigation()
+        _uiState.value = KioskUiState.Ready
+
+        if (!committed) {
+            cancelPending = true
+            // Bounded, or a cancel would silently hijack whatever the viewer
+            // chooses to open several minutes later.
+            cancelGraceJob = viewModelScope.launch {
+                delay(cancelGraceMs)
+                cancelPending = false
+            }
+        }
+        return committed
+    }
+
     fun onMainFrameError() {
         timeoutJob?.cancel()
+        clearNavigation()
         _uiState.value = KioskUiState.Failed(FailureKind.RETRYABLE)
     }
 
     fun onFatal() {
         timeoutJob?.cancel()
+        clearNavigation()
         _uiState.value = KioskUiState.Failed(FailureKind.FATAL)
+    }
+
+    private fun clearNavigation() {
+        navShowJob?.cancel()
+        navTimeoutJob?.cancel()
+        navigationInFlight = false
+        navigationCommitted = false
     }
 
     fun onModeChanged(mode: Mode) {
@@ -123,5 +236,12 @@ class KioskViewModel(
 
     fun onFullscreenChanged(fullscreen: Boolean) {
         _fullscreen.value = fullscreen
+        // Video takes the whole screen. A spinner over it, or one that reappears
+        // mid-playback because a pending navigation timer fired, would black out
+        // what the viewer is watching.
+        if (fullscreen && navigationInFlight) {
+            clearNavigation()
+            _uiState.value = KioskUiState.Ready
+        }
     }
 }

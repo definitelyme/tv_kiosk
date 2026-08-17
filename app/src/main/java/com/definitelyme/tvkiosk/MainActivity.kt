@@ -83,6 +83,11 @@ class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
             ),
             longPressMs = AppConfig.LONG_PRESS_MS,
             initialMode = AppConfig.START_MODE,
+            // The press is the trigger, not any WebView callback. A card click is
+            // a same-document SPA navigation here: onPageStarted never fires, and
+            // the commit arrives 3-39s later. Waiting for either would leave the
+            // press unacknowledged for exactly the window that gets rage-tapped.
+            onActivated = viewModel::onNavigationStarted,
             onModeChanged = ::onModeChanged,
         )
 
@@ -146,6 +151,19 @@ class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
         if (hasFocus) goImmersive()
     }
 
+    /**
+     * BACK during the loader abandons the load.
+     *
+     * Stop first, then decide: if the new page already committed, staying would
+     * leave the viewer on a half-rendered page they tried to back out of, so
+     * history steps back too. If it had not committed, they never left the page
+     * they were on and it is already correct.
+     */
+    private fun cancelNavigation() {
+        host.stopLoading()
+        if (viewModel.cancelNavigation()) host.goBack()
+    }
+
     private fun onModeChanged(mode: Mode) {
         viewModel.onModeChanged(mode)
         viewModel.onCursorMoved(cursor.point())
@@ -171,8 +189,15 @@ class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
      * @RestrictTo(LIBRARY_GROUP_PREFIX). Calling super is still correct and
      * required — the restriction is about the annotation's scope, not about
      * this being unsafe.
+     *
+     * GestureBackNavigation is suppressed for the same reason this method exists.
+     * Lint wants BACK routed through OnBackPressedDispatcher, which is right for a
+     * handset with a back gesture. This is a leanback app driven by a remote with a
+     * physical BACK key, and BACK has to be classified as short or long against the
+     * same press timeline as OK — which the dispatcher cannot see. The WebView also
+     * consumes these keys before they would reach it.
      */
-    @SuppressLint("RestrictedApi")
+    @SuppressLint("RestrictedApi", "GestureBackNavigation")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         // While an error overlay is up it owns the remote. Routing keys into a
         // page that failed to load would swallow them and strand the viewer on
@@ -183,6 +208,16 @@ class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
         // what every other video app on the platform does.
         if (viewModel.fullscreen.value && event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (event.action == KeyEvent.ACTION_UP) host.exitFullscreen()
+            return true
+        }
+
+        // The navigation loader owns the remote while it is up. Queueing presses
+        // into a page that is still arriving is what turns one impatient tap into
+        // a burst of clicks landing on whatever finally renders.
+        if (viewModel.uiState.value is KioskUiState.Navigating) {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                if (event.action == KeyEvent.ACTION_UP) cancelNavigation()
+            }
             return true
         }
 
@@ -219,6 +254,16 @@ class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
             // first press hovers, and only the second one can click.
             if (router.mode == Mode.CURSOR) cursor.syncHover()
         }
+    }
+
+    override fun onNavigationStarted() {
+        viewModel.onNavigationStarted()
+    }
+
+    override fun onNavigationCommitted() {
+        // True when the viewer cancelled this navigation before it committed and
+        // it landed anyway, which a client-side route change always does.
+        if (viewModel.onNavigationCommitted()) host.goBack()
     }
 
     override fun onMainFrameError() {

@@ -3,6 +3,7 @@
     <string name="app_name">TV Kiosk</string>
     <string name="press_back_again">Press BACK again to exit</string>
     <string name="loading">Loading…</string>
+    <string name="nav_cancel_hint">Press BACK to cancel</string>
     <string name="error_retryable">Could not load. Check your connection.</string>
     <string name="error_fatal">The page keeps crashing. Try again later.</string>
     <string name="retry">Retry</string>

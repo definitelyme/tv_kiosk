@@ -14,28 +14,29 @@ class BackPolicy(
     private var lastBackAt: Long? = null
 
     /**
-     * Handles a short BACK press.
+     * Handles a short BACK press: page history first, then a double-tap to exit.
      *
-     * @return true if the caller should switch to [Mode.FOCUS].
+     * BACK deliberately does not touch the input mode. It used to return the
+     * caller to [Mode.FOCUS], which was right when the app started in FOCUS and
+     * CURSOR was a temporary state BACK escaped. The app now starts in CURSOR, so
+     * that rule spent every first BACK press switching to a mode the viewer never
+     * asked for, and page history was unreachable. Long-press OK is the mode
+     * toggle; BACK means back.
      */
-    fun onShortBack(mode: Mode): Boolean {
-        // Cursor mode never exits the app; BACK is its way out.
-        if (mode == Mode.CURSOR) return true
-
+    fun onShortBack() {
         if (page.canGoBack()) {
             page.goBack()
-            return false
+            return
         }
 
         val t = now()
         val previous = lastBackAt
         if (previous != null && t - previous <= doubleTapWindowMs) {
             shell.exit()
-            return false
+            return
         }
         lastBackAt = t
         shell.warnBeforeExit()
-        return false
     }
 
     /** Force exit, regardless of remaining history. */

@@ -1,8 +1,6 @@
 package com.definitelyme.tvkiosk.input
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BackPolicyTest {
@@ -14,27 +12,18 @@ class BackPolicyTest {
     private fun policy() = BackPolicy(page, shell, 2_000L) { clock }
 
     @Test
-    fun cursorModeReturnsToFocusWithoutExiting() {
-        page.back = true
-        val switchToFocus = policy().onShortBack(Mode.CURSOR)
-        assertTrue(switchToFocus)
-        assertEquals(0, page.goBackCalls)
-        assertEquals(0, shell.exits)
-    }
-
-    @Test
     fun historyIsPreferredOverExiting() {
         page.back = true
-        val switchToFocus = policy().onShortBack(Mode.FOCUS)
-        assertFalse(switchToFocus)
+        policy().onShortBack()
         assertEquals(1, page.goBackCalls)
         assertEquals(0, shell.exits)
+        assertEquals(0, shell.warns)
     }
 
     @Test
     fun firstBackAtRootWarnsOnly() {
         page.back = false
-        policy().onShortBack(Mode.FOCUS)
+        policy().onShortBack()
         assertEquals(1, shell.warns)
         assertEquals(0, shell.exits)
     }
@@ -43,9 +32,9 @@ class BackPolicyTest {
     fun secondBackWithinWindowExits() {
         page.back = false
         val p = policy()
-        p.onShortBack(Mode.FOCUS)
+        p.onShortBack()
         clock += 1_500
-        p.onShortBack(Mode.FOCUS)
+        p.onShortBack()
         assertEquals(1, shell.exits)
     }
 
@@ -53,11 +42,22 @@ class BackPolicyTest {
     fun secondBackAfterWindowDoesNotExit() {
         page.back = false
         val p = policy()
-        p.onShortBack(Mode.FOCUS)
+        p.onShortBack()
         clock += 3_000
-        p.onShortBack(Mode.FOCUS)
+        p.onShortBack()
         assertEquals(0, shell.exits)
         assertEquals(2, shell.warns)
+    }
+
+    // Regression guard for the sentinel bug: a Long.MIN_VALUE "never pressed"
+    // marker makes now() - lastBackAt overflow negative, which satisfies the
+    // double-tap window and exits the app on the very first BACK press.
+    @Test
+    fun firstBackNeverExitsEvenAtClockZero() {
+        page.back = false
+        clock = 0L
+        policy().onShortBack()
+        assertEquals(0, shell.exits)
     }
 
     // Load-bearing: the target is a Next.js SPA that pushes history constantly,

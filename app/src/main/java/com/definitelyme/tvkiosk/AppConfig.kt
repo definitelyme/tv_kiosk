@@ -56,17 +56,103 @@ object AppConfig {
     const val CURSOR_STEP_MAX_DP = 160f
 
     /**
-     * Overshoot pixels that earn one wheel notch when the pointer is pushed past
-     * an edge. A notch is a fixed ~40 CSS px in Chromium, so at 16 a single
-     * press travels roughly a third of the viewport.
+     * Measured on the target device, not estimated: Chromium moves a fixed
+     * 64 CSS px per wheel notch on Android and ignores the axis magnitude
+     * entirely. Verified as scrollY 0 -> 256 -> 512 -> 768 -> 1024 across four
+     * single presses, which is four notches each.
+     *
+     * Used only to assert the scroll ceiling in tests. Nothing reads it at
+     * runtime, because Chromium owns the real number.
      */
-    const val SCROLL_OVERSHOOT_PX_PER_NOTCH = 16f
+    const val CSS_PX_PER_WHEEL_NOTCH = 64
 
-    /** Ceiling on notches per press, so a held D-pad accelerates but stays readable. */
-    const val MAX_SCROLL_NOTCHES = 12
+    /**
+     * Overshoot pixels that earn one wheel notch when the pointer is pushed past
+     * an edge.
+     *
+     * Was 16, which made a single press 4 notches — 256 CSS px, or 47% of the
+     * 540px viewport. At 32 a press is 2 notches, a comfortable quarter screen.
+     */
+    const val SCROLL_OVERSHOOT_PX_PER_NOTCH = 32f
+
+    /**
+     * Ceiling on notches per press. This one is load-bearing, not a comfort knob.
+     *
+     * Was 12, which is 768 CSS px — 1.42 viewports. Travelling more than one
+     * viewport in a single event leaves *no* rastered tile on screen, so Chromium
+     * must raster a whole fresh screenful and paints the page's base colour while
+     * it does. On the target that colour is pure black, and frames took up to
+     * 1.9 s. At 6 a held key moves 384 CSS px, keeping ~29% of the previous
+     * screen and its tiles. Do not raise this past 8 (= 512 CSS px).
+     */
+    const val MAX_SCROLL_NOTCHES = 6
+
+    /**
+     * Cap on the pixel width of images fetched through the site's image proxy.
+     *
+     * The target requests TMDB `/t/p/original` assets — 3840x2160 — and paints
+     * them at 960x540. See [com.definitelyme.tvkiosk.web.ImageRules] for the
+     * measurements. 1280 is more detail than a 960 CSS px viewport can show and
+     * cuts the page's decode demand by roughly three quarters.
+     */
+    const val MAX_IMAGE_WIDTH_PX = 1280
+
+    /** Give up on a rewritten image quickly; a slow proxy must not stall the page. */
+    const val IMAGE_FETCH_TIMEOUT_MS = 8_000
+
+    /**
+     * How often to throw away cached copies of the site's images.
+     *
+     * The cap in [com.definitelyme.tvkiosk.web.ImageRules] only applies to
+     * requests that reach `shouldInterceptRequest`, and a service-worker cache
+     * hit never does. The target's worker held 32 full-size images that kept
+     * being served at 3840x2160 — 1016 MB of decode demand against a capped
+     * 210 MB. Purging on a schedule bounds how long a stale entry can survive.
+     *
+     * Cost of a purge is one slower page load, so this trades a little bandwidth
+     * for a guarantee. Twelve hours is well inside a normal viewing gap.
+     */
+    const val IMAGE_CACHE_PURGE_INTERVAL_MS = 12 * 60 * 60 * 1_000L
 
     /** How long the "hold OK" hint stays up after the first successful load. */
     const val HINT_VISIBLE_MS = 7_000L
+
+    /**
+     * Grace period before the navigation loader appears.
+     *
+     * The site's own progress indicator is a hairline bar at the very top of the
+     * page — invisible from a sofa — so a multi-second navigation reads as a dead
+     * press and gets rage-tapped. But most navigations are quick, and an overlay
+     * that blinks on every press is worse than none. This is the line between the
+     * two.
+     */
+    const val NAV_LOADER_SHOW_DELAY_MS = 300L
+
+    /**
+     * Hard ceiling on the navigation loader.
+     *
+     * Deliberately generous, because the thing it is waiting for is genuinely slow:
+     * a card click on the target committed in 3.4s on one measurement and 38.8s on
+     * another, on a device with memory to spare both times. A tight ceiling would
+     * drop the overlay while the page is still coming and hand the viewer back the
+     * stale screen that caused the rage-tapping.
+     *
+     * This is a backstop, not the escape hatch. BACK cancels at any moment and the
+     * overlay says so, which is what makes a long ceiling safe: a press that
+     * activated nothing at all costs one BACK, not a wait.
+     */
+    const val NAV_LOADER_TIMEOUT_MS = 25_000L
+
+    /**
+     * How long a cancelled navigation stays cancelled.
+     *
+     * `WebView.stopLoading()` does not abort a client-side route change, and the
+     * target's card clicks are exactly that — measured, the page still arrived
+     * after BACK was pressed. So the cancel is honoured when the commit lands
+     * instead, and this bounds the wait: long enough to cover a slow commit,
+     * short enough that it cannot hijack a page the viewer opens later.
+     */
+    const val NAV_CANCEL_GRACE_MS = 10_000L
 
     /**
      * Deliberately longer than ViewConfiguration's 500ms.
@@ -81,9 +167,19 @@ object AppConfig {
     const val RECOVERY_WINDOW_MS = 60_000L
 
     /**
-     * Ships empty and should stay that way unless a domain is *observed* causing
-     * problems. The target serves its poster art through a third-party image
-     * proxy, so over-blocking strips the page of every image it has.
+     * Only domains *observed* causing problems belong here. The target serves its
+     * poster art through a third-party image proxy, so over-blocking strips the
+     * page of every image it has.
+     *
+     * YouTube: every title page mounts two trailer iframes, each a full player
+     * API instance pulling its own script bundle. Measured 6-16 s of iframe
+     * churn after a click on a device with 4 slow cores. A kiosk exists to play
+     * the title, not its trailer. Blocking the embed document is enough — its
+     * subresources are never requested.
      */
-    val BLOCKED_HOSTS: Set<String> = emptySet()
+    val BLOCKED_HOSTS: Set<String> = setOf(
+        "www.youtube.com",
+        "youtube.com",
+        "www.youtube-nocookie.com",
+    )
 }
