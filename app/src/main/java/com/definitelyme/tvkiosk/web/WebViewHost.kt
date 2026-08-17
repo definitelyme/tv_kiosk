@@ -31,6 +31,10 @@ import com.definitelyme.tvkiosk.AppConfig
 import com.definitelyme.tvkiosk.BuildConfig
 import com.definitelyme.tvkiosk.input.PageActions
 import java.io.ByteArrayInputStream
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlin.math.sign
 
 /**
  * Owns the WebView and every Android-facing callback.
@@ -155,23 +159,38 @@ class WebViewHost(
      * drives the site's horizontal carousels; scrollBy only ever moves the
      * document.
      */
+    /**
+     * Measured on the target device: Chromium moves a fixed ~40 CSS px per wheel
+     * event on Android and ignores the axis magnitude entirely. Scaling the axis
+     * value therefore does nothing, and the distance has to come from the number
+     * of events dispatched.
+     */
     override fun scrollBy(dx: Float, dy: Float) {
-        val t = SystemClock.uptimeMillis()
-        val event = mouseEvent(
-            action = MotionEvent.ACTION_SCROLL,
-            x = lastHoverX,
-            y = lastHoverY,
-            downTime = t,
-            eventTime = t,
-            buttonState = 0,
-        ) {
-            // Wheel axes are inverted relative to content movement: a negative
-            // vscroll pushes the page toward its end.
-            setAxisValue(MotionEvent.AXIS_VSCROLL, -dy / AppConfig.SCROLL_OVERSHOOT_PX_PER_NOTCH)
-            setAxisValue(MotionEvent.AXIS_HSCROLL, -dx / AppConfig.SCROLL_OVERSHOOT_PX_PER_NOTCH)
+        // Wheel axes are inverted relative to content movement: a negative
+        // vscroll pushes the page toward its end.
+        val stepX = -sign(dx)
+        val stepY = -sign(dy)
+        val overshoot = max(abs(dx), abs(dy))
+        val notches = (overshoot / AppConfig.SCROLL_OVERSHOOT_PX_PER_NOTCH)
+            .roundToInt()
+            .coerceIn(1, AppConfig.MAX_SCROLL_NOTCHES)
+
+        repeat(notches) {
+            val t = SystemClock.uptimeMillis()
+            val event = mouseEvent(
+                action = MotionEvent.ACTION_SCROLL,
+                x = lastHoverX,
+                y = lastHoverY,
+                downTime = t,
+                eventTime = t,
+                buttonState = 0,
+            ) {
+                setAxisValue(MotionEvent.AXIS_VSCROLL, stepY)
+                setAxisValue(MotionEvent.AXIS_HSCROLL, stepX)
+            }
+            web.dispatchGenericMotionEvent(event)
+            event.recycle()
         }
-        web.dispatchGenericMotionEvent(event)
-        event.recycle()
     }
 
     private var lastHoverX = 0f

@@ -56,11 +56,14 @@ object AppConfig {
     const val CURSOR_STEP_MAX_DP = 160f
 
     /**
-     * Overshoot pixels that make up one wheel notch when the pointer is pushed
-     * past an edge. Lower means the page travels further per press; a notch is
-     * worth far more than a pixel, so this is well under 1:1.
+     * Overshoot pixels that earn one wheel notch when the pointer is pushed past
+     * an edge. A notch is a fixed ~40 CSS px in Chromium, so at 16 a single
+     * press travels roughly a third of the viewport.
      */
-    const val SCROLL_OVERSHOOT_PX_PER_NOTCH = 12f
+    const val SCROLL_OVERSHOOT_PX_PER_NOTCH = 16f
+
+    /** Ceiling on notches per press, so a held D-pad accelerates but stays readable. */
+    const val MAX_SCROLL_NOTCHES = 12
 
     /** How long the "hold OK" hint stays up after the first successful load. */
     const val HINT_VISIBLE_MS = 7_000L
