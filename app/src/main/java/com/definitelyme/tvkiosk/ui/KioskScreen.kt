@@ -12,6 +12,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.definitelyme.tvkiosk.cursor.CursorPoint
 import com.definitelyme.tvkiosk.input.Mode
 import com.definitelyme.tvkiosk.ui.components.CursorOverlay
+import com.definitelyme.tvkiosk.ui.components.HintOverlay
 import com.definitelyme.tvkiosk.ui.components.StatusOverlay
 import com.definitelyme.tvkiosk.ui.theme.KioskBackground
 
@@ -30,6 +31,7 @@ fun KioskScreen(
     uiState: KioskUiState,
     mode: Mode,
     cursor: CursorPoint,
+    hintVisible: Boolean,
     webContainer: FrameLayout,
     fullscreenContainer: FrameLayout,
     onViewportChanged: (width: Int, height: Int) -> Unit,
@@ -54,6 +56,8 @@ fun KioskScreen(
         if (mode == Mode.CURSOR) {
             CursorOverlay(point = cursor)
         }
+
+        HintOverlay(visible = hintVisible, mode = mode)
 
         StatusOverlay(state = uiState, onRetry = onRetry)
     }

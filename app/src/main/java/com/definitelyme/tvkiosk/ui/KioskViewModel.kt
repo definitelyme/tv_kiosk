@@ -25,13 +25,18 @@ import kotlinx.coroutines.launch
 class KioskViewModel(
     private val loadTimeoutMs: Long = AppConfig.LOAD_TIMEOUT_MS,
     private val splashDismissProgress: Int = AppConfig.SPLASH_DISMISS_PROGRESS,
+    private val hintVisibleMs: Long = AppConfig.HINT_VISIBLE_MS,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow<KioskUiState>(KioskUiState.Loading(0))
     val uiState: StateFlow<KioskUiState> = _uiState.asStateFlow()
 
-    private val _mode = MutableStateFlow(Mode.FOCUS)
+    private val _mode = MutableStateFlow(AppConfig.START_MODE)
     val mode: StateFlow<Mode> = _mode.asStateFlow()
+
+    /** The one-off "hold OK to switch modes" prompt. */
+    private val _hint = MutableStateFlow(false)
+    val hint: StateFlow<Boolean> = _hint.asStateFlow()
 
     private val _cursor = MutableStateFlow(CursorPoint(0f, 0f))
     val cursor: StateFlow<CursorPoint> = _cursor.asStateFlow()
@@ -40,6 +45,8 @@ class KioskViewModel(
     val fullscreen: StateFlow<Boolean> = _fullscreen.asStateFlow()
 
     private var timeoutJob: Job? = null
+    private var hintJob: Job? = null
+    private var hintAlreadyShown = false
 
     /** Call whenever a load is kicked off, including retries. Arms the timeout. */
     fun onLoadStarted() {
@@ -64,6 +71,7 @@ class KioskViewModel(
             percent >= splashDismissProgress -> {
                 timeoutJob?.cancel()
                 _uiState.value = KioskUiState.Ready
+                showHintOnce()
             }
 
             // Only advance the splash. An in-page SPA navigation drops progress
@@ -85,6 +93,28 @@ class KioskViewModel(
 
     fun onModeChanged(mode: Mode) {
         _mode.value = mode
+        // Switching modes proves the hint was read. Keeping it up after that is
+        // just clutter over the page.
+        dismissHint()
+    }
+
+    /**
+     * The pointer is only discoverable if something says so. Shown once per
+     * process, not per load, so a retry does not put it back on screen.
+     */
+    private fun showHintOnce() {
+        if (hintAlreadyShown) return
+        hintAlreadyShown = true
+        _hint.value = true
+        hintJob = viewModelScope.launch {
+            delay(hintVisibleMs)
+            _hint.value = false
+        }
+    }
+
+    private fun dismissHint() {
+        hintJob?.cancel()
+        _hint.value = false
     }
 
     fun onCursorMoved(point: CursorPoint) {

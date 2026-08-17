@@ -7,39 +7,6 @@ import org.junit.Test
 
 class BackPolicyTest {
 
-    private class FakePage(var back: Boolean = false) : PageActions {
-        var goBackCalls = 0
-        var enterCalls = 0
-        val taps = mutableListOf<Pair<Float, Float>>()
-
-        override fun canGoBack() = back
-
-        override fun goBack() {
-            goBackCalls++
-        }
-
-        override fun sendEnter() {
-            enterCalls++
-        }
-
-        override fun tap(x: Float, y: Float) {
-            taps.add(x to y)
-        }
-    }
-
-    private class FakeShell : ShellActions {
-        var exits = 0
-        var warns = 0
-
-        override fun exit() {
-            exits++
-        }
-
-        override fun warnBeforeExit() {
-            warns++
-        }
-    }
-
     private var clock = 0L
     private val page = FakePage()
     private val shell = FakeShell()

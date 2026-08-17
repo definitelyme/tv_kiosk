@@ -6,6 +6,8 @@
     <string name="error_retryable">Could not load. Check your connection.</string>
     <string name="error_fatal">The page keeps crashing. Try again later.</string>
     <string name="retry">Retry</string>
-    <string name="cursor_mode_on">Cursor mode — hold OK to go back to focus</string>
-    <string name="cursor_mode_off">Focus mode</string>
+    <string name="cursor_mode_on">Pointer</string>
+    <string name="cursor_mode_off">Focus navigation</string>
+    <string name="hint_cursor_mode">Move the pointer with the D-pad · OK to click · Hold OK for focus navigation</string>
+    <string name="hint_focus_mode">D-pad moves focus · OK to select · Hold OK for the pointer</string>
 </resources>

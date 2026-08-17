@@ -1,5 +1,7 @@
 package com.definitelyme.tvkiosk
 
+import com.definitelyme.tvkiosk.input.Mode
+
 /**
  * Every tunable value in the app, and the only place the target site is named.
  *
@@ -31,9 +33,46 @@ object AppConfig {
      */
     const val SPLASH_DISMISS_PROGRESS = 80
 
-    const val CURSOR_STEP_BASE_DP = 24f
-    const val CURSOR_STEP_ACCEL_DP = 6f
-    const val CURSOR_STEP_MAX_DP = 90f
+    /**
+     * CURSOR, not FOCUS.
+     *
+     * Chromium's spatial navigation is the better model on a page built for a
+     * remote, but this one is not: every poster in every carousel is focusable,
+     * including the off-screen ones, so walking a row costs a dozen presses.
+     * A pointer sidesteps the site's DOM order entirely, and it is the only
+     * thing that can reach the play overlay inside the player's cross-origin
+     * iframe. Hold OK to switch to FOCUS when spatial nav is the faster route.
+     */
+    val START_MODE = Mode.CURSOR
+
+    /**
+     * Tuned for 1920x1080 at density 2.0, where 1dp is 2px. The base step is
+     * what a single deliberate press moves; the ramp is what a held D-pad
+     * reaches, and it has to cross 1920px in about a second or aiming feels
+     * broken.
+     */
+    const val CURSOR_STEP_BASE_DP = 32f
+    const val CURSOR_STEP_ACCEL_DP = 12f
+    const val CURSOR_STEP_MAX_DP = 160f
+
+    /**
+     * Overshoot pixels that make up one wheel notch when the pointer is pushed
+     * past an edge. Lower means the page travels further per press; a notch is
+     * worth far more than a pixel, so this is well under 1:1.
+     */
+    const val SCROLL_OVERSHOOT_PX_PER_NOTCH = 12f
+
+    /** How long the "hold OK" hint stays up after the first successful load. */
+    const val HINT_VISIBLE_MS = 7_000L
+
+    /**
+     * Deliberately longer than ViewConfiguration's 500ms.
+     *
+     * Getting this wrong is not a small error: a press misread as a long one
+     * silently swaps the entire input mode, so the next OK does something the
+     * viewer did not ask for. A firm hold should be required.
+     */
+    const val LONG_PRESS_MS = 700L
 
     const val MAX_RECOVERIES = 3
     const val RECOVERY_WINDOW_MS = 60_000L

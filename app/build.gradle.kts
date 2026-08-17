@@ -50,6 +50,20 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
+
+    lint {
+        abortOnError = true
+        // The AndroidX versions in gradle/libs.versions.toml are pinned to the
+        // last line that builds against compileSdk 36 on AGP 8.x. Lint is right
+        // that newer ones exist; upgrading means moving AGP, Gradle, the SDK
+        // platform and all of AndroidX together, which is a deliberate decision
+        // and not a per-dependency nudge.
+        disable += setOf(
+            "GradleDependency",
+            "AndroidGradlePluginVersion",
+            "NewerVersionAvailable",
+        )
+    }
 }
 
 kotlin {

@@ -18,9 +18,10 @@ class InputRouter(
     private val page: PageActions,
     private val backPolicy: BackPolicy,
     private val longPressMs: Long,
+    initialMode: Mode = Mode.FOCUS,
     private val onModeChanged: (Mode) -> Unit,
 ) {
-    var mode: Mode = Mode.FOCUS
+    var mode: Mode = initialMode
         private set
 
     private var centerDownAt = 0L
@@ -50,7 +51,7 @@ class InputRouter(
         if (press.eventTime - centerDownAt >= longPressMs) {
             setMode(if (mode == Mode.FOCUS) Mode.CURSOR else Mode.FOCUS)
         } else if (mode == Mode.CURSOR) {
-            cursor.tapAtPointer()
+            cursor.clickAtPointer()
         } else {
             page.sendEnter()
         }

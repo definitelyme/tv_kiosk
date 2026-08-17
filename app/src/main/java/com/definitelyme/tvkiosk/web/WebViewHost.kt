@@ -4,9 +4,11 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -21,6 +23,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
+import androidx.core.graphics.createBitmap
 import androidx.webkit.WebResourceErrorCompat
 import androidx.webkit.WebViewClientCompat
 import androidx.webkit.WebViewCompat
@@ -100,17 +103,130 @@ class WebViewHost(
         web.dispatchKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER, 0))
     }
 
-    override fun tap(x: Float, y: Float) {
+    override fun hover(x: Float, y: Float) {
         val t = SystemClock.uptimeMillis()
-        // ACTION_UP carries a later eventTime: a zero-duration gesture reads as
-        // a blip and some handlers discard it.
-        dispatchAndRecycle(MotionEvent.obtain(t, t, MotionEvent.ACTION_DOWN, x, y, 0))
-        dispatchAndRecycle(MotionEvent.obtain(t, t + TAP_DURATION_MS, MotionEvent.ACTION_UP, x, y, 0))
+        val event = mouseEvent(MotionEvent.ACTION_HOVER_MOVE, x, y, t, t, buttonState = 0)
+        web.dispatchGenericMotionEvent(event)
+        event.recycle()
     }
 
-    private fun dispatchAndRecycle(event: MotionEvent) {
-        web.dispatchTouchEvent(event)
+    /**
+     * Hover with a mouse, press with a finger.
+     *
+     * A mouse button press alone is not enough: Chromium renders the :hover and
+     * :active states from it but does not always complete it into a DOM click,
+     * so links never navigate. A touch pair is the path Blink reliably turns
+     * into a click, and sending the mouse move first still leaves the page's
+     * hover affordances up.
+     */
+    override fun click(x: Float, y: Float) {
+        hover(x, y)
+
+        // Captured after the hover so the sequence is monotonic. Timestamps that
+        // run backwards get dropped.
+        val downTime = SystemClock.uptimeMillis()
+        if (BuildConfig.DEBUG) Log.d(TAG, "click at $x,$y")
+
+        val down = touchEvent(MotionEvent.ACTION_DOWN, x, y, downTime, downTime)
+        web.dispatchTouchEvent(down)
+        down.recycle()
+
+        // ACTION_UP carries a later eventTime: a zero-duration gesture reads as
+        // a blip and some handlers discard it.
+        val up = touchEvent(
+            MotionEvent.ACTION_UP, x, y, downTime, downTime + CLICK_DURATION_MS,
+        )
+        web.dispatchTouchEvent(up)
+        up.recycle()
+    }
+
+    private fun touchEvent(
+        action: Int,
+        x: Float,
+        y: Float,
+        downTime: Long,
+        eventTime: Long,
+    ): MotionEvent = MotionEvent.obtain(downTime, eventTime, action, x, y, 0)
+
+    /**
+     * A wheel event at the pointer, not WebView.scrollBy.
+     *
+     * The wheel scrolls whichever container is under the pointer, so it also
+     * drives the site's horizontal carousels; scrollBy only ever moves the
+     * document.
+     */
+    override fun scrollBy(dx: Float, dy: Float) {
+        val t = SystemClock.uptimeMillis()
+        val event = mouseEvent(
+            action = MotionEvent.ACTION_SCROLL,
+            x = lastHoverX,
+            y = lastHoverY,
+            downTime = t,
+            eventTime = t,
+            buttonState = 0,
+        ) {
+            // Wheel axes are inverted relative to content movement: a negative
+            // vscroll pushes the page toward its end.
+            setAxisValue(MotionEvent.AXIS_VSCROLL, -dy / AppConfig.SCROLL_OVERSHOOT_PX_PER_NOTCH)
+            setAxisValue(MotionEvent.AXIS_HSCROLL, -dx / AppConfig.SCROLL_OVERSHOOT_PX_PER_NOTCH)
+        }
+        web.dispatchGenericMotionEvent(event)
         event.recycle()
+    }
+
+    private var lastHoverX = 0f
+    private var lastHoverY = 0f
+
+    /**
+     * Builds a genuine mouse event.
+     *
+     * TOOL_TYPE_MOUSE and SOURCE_MOUSE are the load-bearing part: with the
+     * default touch tooling Chromium routes these as touch input and every
+     * hover-driven affordance on the page stays hidden.
+     */
+    private fun mouseEvent(
+        action: Int,
+        x: Float,
+        y: Float,
+        downTime: Long,
+        eventTime: Long,
+        buttonState: Int,
+        configureCoords: MotionEvent.PointerCoords.() -> Unit = {},
+    ): MotionEvent {
+        lastHoverX = x
+        lastHoverY = y
+
+        val properties = arrayOf(
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_MOUSE
+            },
+        )
+        val coords = arrayOf(
+            MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                pressure = 1f
+                size = 1f
+                configureCoords()
+            },
+        )
+        return MotionEvent.obtain(
+            downTime,
+            eventTime,
+            action,
+            1,
+            properties,
+            coords,
+            0,
+            buttonState,
+            1f,
+            1f,
+            0,
+            0,
+            InputDevice.SOURCE_MOUSE,
+            0,
+        )
     }
 
     // ---------- lifecycle ----------
@@ -210,10 +326,14 @@ class WebViewHost(
             // Subframes load freely. The player is a cross-origin iframe on
             // another host; blocking it would disable playback.
             if (!request.isForMainFrame) return false
-            return HostRules.shouldBlockMainFrameNav(
+            val blocked = HostRules.shouldBlockMainFrameNav(
                 request.url.host.orEmpty(),
                 AppConfig.HOST,
             )
+            if (BuildConfig.DEBUG) {
+                Log.d(TAG, "mainframe nav ${if (blocked) "BLOCKED" else "allowed"}: ${request.url}")
+            }
+            return blocked
         }
 
         override fun shouldInterceptRequest(
@@ -234,10 +354,12 @@ class WebViewHost(
         override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
             // Recorded on every commit because a dead WebView cannot be queried.
             lastKnownUrl = url
+            if (BuildConfig.DEBUG) Log.d(TAG, "history -> $url")
         }
 
         override fun onPageFinished(view: WebView, url: String) {
             injectFocusVisibilityCss(view)
+            if (BuildConfig.DEBUG) injectInputDiagnostics(view)
         }
 
         override fun onReceivedError(
@@ -255,7 +377,14 @@ class WebViewHost(
             view: WebView,
             detail: RenderProcessGoneDetail,
         ): Boolean {
-            Log.w(TAG, "renderer gone, crashed=${detail.didCrash()}")
+            // didCrash() is API 26+, and so is this callback — the framework
+            // never invokes it below that. The guard is for lint's benefit.
+            val cause = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (detail.didCrash()) "crashed" else "killed for memory"
+            } else {
+                "unknown"
+            }
+            Log.w(TAG, "renderer gone: $cause")
             if (!recoveries.recordAndShouldRetry()) {
                 callbacks.onFatal()
                 return true // returning false rethrows and kills the app
@@ -309,12 +438,17 @@ class WebViewHost(
         }
 
         /** Suppresses the grey placeholder frame the default poster paints. */
-        override fun getDefaultVideoPoster(): Bitmap? =
-            Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+        override fun getDefaultVideoPoster(): Bitmap? = createBitmap(1, 1)
 
         override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+            // The target emits hundreds of preload warnings per load, which
+            // drown out anything worth reading. Errors and our own diagnostics
+            // only.
             if (BuildConfig.DEBUG) {
-                Log.d(TAG, "JS ${consoleMessage.message()}")
+                val message = consoleMessage.message()
+                val worthReading = message.startsWith("KIOSKDIAG") ||
+                    consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR
+                if (worthReading) Log.d(TAG, "JS $message")
             }
             return true
         }
@@ -342,6 +476,37 @@ class WebViewHost(
         view.evaluateJavascript(js, null)
     }
 
+    /**
+     * Debug-only. Reports what the synthetic pointer actually lands on, which is
+     * the only way to tell "the click never reached the DOM" apart from "the
+     * click landed on something that does not navigate".
+     */
+    private fun injectInputDiagnostics(view: WebView) {
+        val js = """
+            (function(){
+              if (window.__kioskDiag) return;
+              window.__kioskDiag = true;
+              var d = function(e, kind){
+                var t = e.target;
+                var a = t.closest ? t.closest('a') : null;
+                console.log('KIOSKDIAG ' + kind +
+                  ' tag=' + (t.tagName || '?') +
+                  ' cls=' + String(t.className || '').slice(0, 60) +
+                  ' href=' + (a ? a.getAttribute('href') : 'none') +
+                  ' at=' + Math.round(e.clientX) + ',' + Math.round(e.clientY) +
+                  ' scrollY=' + Math.round(window.scrollY));
+              };
+              ['pointerdown','click'].forEach(function(k){
+                document.addEventListener(k, function(e){ d(e, k); }, true);
+              });
+              document.addEventListener('scroll', function(){
+                console.log('KIOSKDIAG scroll scrollY=' + Math.round(window.scrollY));
+              }, true);
+            })();
+        """.trimIndent()
+        view.evaluateJavascript(js, null)
+    }
+
     private fun rebuild() {
         val restoreTo = lastKnownUrl
         container.removeView(web)
@@ -353,6 +518,6 @@ class WebViewHost(
 
     private companion object {
         const val TAG = "TvKiosk"
-        const val TAP_DURATION_MS = 50L
+        const val CLICK_DURATION_MS = 50L
     }
 }

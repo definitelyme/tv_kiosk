@@ -1,11 +1,12 @@
 package com.definitelyme.tvkiosk
 
+import android.annotation.SuppressLint
 import android.graphics.Color
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Log
 import android.view.KeyEvent
 import android.view.View
-import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -80,9 +81,8 @@ class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
                 doubleTapWindowMs = AppConfig.BACK_DOUBLE_TAP_WINDOW_MS,
                 now = { SystemClock.uptimeMillis() },
             ),
-            // The platform's own threshold, so a long press here feels like a
-            // long press everywhere else on the device.
-            longPressMs = ViewConfiguration.getLongPressTimeout().toLong(),
+            longPressMs = AppConfig.LONG_PRESS_MS,
+            initialMode = AppConfig.START_MODE,
             onModeChanged = ::onModeChanged,
         )
 
@@ -91,16 +91,25 @@ class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
                 val uiState by viewModel.uiState.collectAsStateWithLifecycle()
                 val mode by viewModel.mode.collectAsStateWithLifecycle()
                 val cursorPoint by viewModel.cursor.collectAsStateWithLifecycle()
+                val hintVisible by viewModel.hint.collectAsStateWithLifecycle()
 
                 KioskScreen(
                     uiState = uiState,
                     mode = mode,
                     cursor = cursorPoint,
+                    hintVisible = hintVisible,
                     webContainer = webContainer,
                     fullscreenContainer = fullscreenContainer,
                     onViewportChanged = { width, height ->
                         cursor.setBounds(width.toFloat(), height.toFloat())
                         viewModel.onCursorMoved(cursor.point())
+                        if (BuildConfig.DEBUG) {
+                            Log.d(
+                                TAG,
+                                "viewport=${width}x$height density=${resources.displayMetrics.density} " +
+                                    "baseStep=${dp(AppConfig.CURSOR_STEP_BASE_DP)}",
+                            )
+                        }
                     },
                     onRetry = ::reload,
                 )
@@ -140,7 +149,10 @@ class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
     private fun onModeChanged(mode: Mode) {
         viewModel.onModeChanged(mode)
         viewModel.onCursorMoved(cursor.point())
-        if (mode == Mode.FOCUS) host.requestPageFocus()
+        when (mode) {
+            Mode.FOCUS -> host.requestPageFocus()
+            Mode.CURSOR -> cursor.syncHover()
+        }
         Toast.makeText(
             this,
             if (mode == Mode.CURSOR) R.string.cursor_mode_on else R.string.cursor_mode_off,
@@ -150,6 +162,17 @@ class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
 
     // ---------- input ----------
 
+    /**
+     * dispatchKeyEvent, not onKeyDown/onKeyUp: the WebView consumes D-pad keys
+     * before they would ever bubble back up to the Activity, and CURSOR mode
+     * has to see both edges of a press to tell a click from a mode toggle.
+     *
+     * The suppression is for androidx.core marking its own override
+     * @RestrictTo(LIBRARY_GROUP_PREFIX). Calling super is still correct and
+     * required — the restriction is about the annotation's scope, not about
+     * this being unsafe.
+     */
+    @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         // While an error overlay is up it owns the remote. Routing keys into a
         // page that failed to load would swallow them and strand the viewer on
@@ -161,6 +184,15 @@ class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
         if (viewModel.fullscreen.value && event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (event.action == KeyEvent.ACTION_UP) host.exitFullscreen()
             return true
+        }
+
+        if (BuildConfig.DEBUG && event.action == KeyEvent.ACTION_DOWN) {
+            Log.d(
+                TAG,
+                "KEY code=${event.keyCode} repeat=${event.repeatCount} " +
+                    "mode=${router.mode} state=${viewModel.uiState.value} " +
+                    "fs=${viewModel.fullscreen.value} cursor=${cursor.x},${cursor.y}",
+            )
         }
 
         val press = KeyPress(
@@ -183,6 +215,9 @@ class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
         if (percent >= AppConfig.SPLASH_DISMISS_PROGRESS && !pageFocused) {
             pageFocused = true
             host.requestPageFocus()
+            // A fresh document has no pointer until one moves. Without this the
+            // first press hovers, and only the second one can click.
+            if (router.mode == Mode.CURSOR) cursor.syncHover()
         }
     }
 
@@ -242,5 +277,9 @@ class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
     override fun onDestroy() {
         host.destroy()
         super.onDestroy()
+    }
+
+    private companion object {
+        const val TAG = "TvKiosk"
     }
 }

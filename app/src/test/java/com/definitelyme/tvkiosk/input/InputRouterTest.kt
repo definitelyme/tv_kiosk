@@ -8,48 +8,21 @@ import org.junit.Test
 
 class InputRouterTest {
 
-    private class FakePage(var back: Boolean = false) : PageActions {
-        var goBackCalls = 0
-        var enterCalls = 0
-        val taps = mutableListOf<Pair<Float, Float>>()
-
-        override fun canGoBack() = back
-
-        override fun goBack() {
-            goBackCalls++
-        }
-
-        override fun sendEnter() {
-            enterCalls++
-        }
-
-        override fun tap(x: Float, y: Float) {
-            taps.add(x to y)
-        }
-    }
-
-    private class FakeShell : ShellActions {
-        var exits = 0
-        var warns = 0
-
-        override fun exit() {
-            exits++
-        }
-
-        override fun warnBeforeExit() {
-            warns++
-        }
-    }
-
     private val page = FakePage()
     private val shell = FakeShell()
     private var clock = 0L
     private val modes = mutableListOf<Mode>()
 
-    private fun router(): InputRouter {
+    private fun router(initialMode: Mode = Mode.FOCUS): InputRouter {
         val cursor = CursorController(page, 24f, 6f, 90f).apply { setBounds(1000f, 500f) }
         val back = BackPolicy(page, shell, 2_000L) { clock }
-        return InputRouter(cursor, page, back, longPressMs = 500L) { modes.add(it) }
+        return InputRouter(
+            cursor = cursor,
+            page = page,
+            backPolicy = back,
+            longPressMs = 500L,
+            initialMode = initialMode,
+        ) { modes.add(it) }
     }
 
     private fun down(code: Int, at: Long, repeat: Int = 0) =
@@ -113,7 +86,7 @@ class InputRouterTest {
         assertTrue(r.handleKey(down(keyRight, 700)))
         r.handleKey(down(keyCenter, 800))
         r.handleKey(up(keyCenter, 900))
-        assertEquals(listOf(524f to 250f), page.taps)
+        assertEquals(listOf(524f to 250f), page.clicks)
     }
 
     @Test
@@ -124,7 +97,7 @@ class InputRouterTest {
         r.handleKey(down(keyCenter, 700))
         r.handleKey(up(keyCenter, 800))
         assertEquals(0, page.enterCalls)
-        assertEquals(1, page.taps.size)
+        assertEquals(1, page.clicks.size)
     }
 
     @Test
@@ -162,6 +135,34 @@ class InputRouterTest {
         r.handleKey(down(keyBack, 0))
         r.handleKey(up(keyBack, 600))
         assertEquals(1, shell.exits)
+    }
+
+    // The app ships cursor-first, so the router has to be usable as a pointer
+    // from the very first press without a mode toggle.
+    @Test
+    fun startingInCursorModeConsumesArrowsImmediately() {
+        val r = router(initialMode = Mode.CURSOR)
+        assertEquals(Mode.CURSOR, r.mode)
+        assertTrue(r.handleKey(down(keyRight, 0)))
+        assertEquals(listOf(524f to 250f), page.hovers)
+    }
+
+    @Test
+    fun startingInCursorModeClicksOnShortCenter() {
+        val r = router(initialMode = Mode.CURSOR)
+        r.handleKey(down(keyCenter, 0))
+        r.handleKey(up(keyCenter, 100))
+        assertEquals(listOf(500f to 250f), page.clicks)
+        assertEquals(0, page.enterCalls)
+    }
+
+    @Test
+    fun longCenterFromCursorStartFallsBackToFocus() {
+        val r = router(initialMode = Mode.CURSOR)
+        r.handleKey(down(keyCenter, 0))
+        r.handleKey(up(keyCenter, 600))
+        assertEquals(Mode.FOCUS, r.mode)
+        assertEquals(listOf(Mode.FOCUS), modes)
     }
 
     @Test
