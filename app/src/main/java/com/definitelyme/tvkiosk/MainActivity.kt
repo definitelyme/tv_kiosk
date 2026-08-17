@@ -1,0 +1,246 @@
+package com.definitelyme.tvkiosk
+
+import android.graphics.Color
+import android.os.Bundle
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.FrameLayout
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.compose.runtime.getValue
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.definitelyme.tvkiosk.cursor.CursorController
+import com.definitelyme.tvkiosk.input.BackPolicy
+import com.definitelyme.tvkiosk.input.InputRouter
+import com.definitelyme.tvkiosk.input.KeyPress
+import com.definitelyme.tvkiosk.input.Mode
+import com.definitelyme.tvkiosk.input.ShellActions
+import com.definitelyme.tvkiosk.ui.KioskScreen
+import com.definitelyme.tvkiosk.ui.KioskUiState
+import com.definitelyme.tvkiosk.ui.KioskViewModel
+import com.definitelyme.tvkiosk.ui.theme.TvKioskTheme
+import com.definitelyme.tvkiosk.web.WebViewHost
+
+/**
+ * Composition root and Android lifecycle owner. Holds no policy of its own:
+ * every decision belongs to [InputRouter], [BackPolicy] or [KioskViewModel],
+ * all of which are unit-tested without a device.
+ */
+class MainActivity : ComponentActivity(), WebViewHost.Callbacks, ShellActions {
+
+    private val viewModel: KioskViewModel by viewModels {
+        viewModelFactory { initializer { KioskViewModel() } }
+    }
+
+    private lateinit var webContainer: FrameLayout
+    private lateinit var fullscreenContainer: FrameLayout
+    private lateinit var host: WebViewHost
+    private lateinit var cursor: CursorController
+    private lateinit var router: InputRouter
+
+    /** Focus is handed to the page once per load, not on every progress tick. */
+    private var pageFocused = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        goImmersive()
+
+        webContainer = FrameLayout(this)
+        fullscreenContainer = FrameLayout(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.BLACK)
+        }
+
+        host = WebViewHost(this, webContainer, this)
+        cursor = CursorController(
+            page = host,
+            baseStep = dp(AppConfig.CURSOR_STEP_BASE_DP),
+            accelStep = dp(AppConfig.CURSOR_STEP_ACCEL_DP),
+            maxStep = dp(AppConfig.CURSOR_STEP_MAX_DP),
+        )
+        router = InputRouter(
+            cursor = cursor,
+            page = host,
+            backPolicy = BackPolicy(
+                page = host,
+                shell = this,
+                doubleTapWindowMs = AppConfig.BACK_DOUBLE_TAP_WINDOW_MS,
+                now = { SystemClock.uptimeMillis() },
+            ),
+            // The platform's own threshold, so a long press here feels like a
+            // long press everywhere else on the device.
+            longPressMs = ViewConfiguration.getLongPressTimeout().toLong(),
+            onModeChanged = ::onModeChanged,
+        )
+
+        setContent {
+            TvKioskTheme {
+                val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+                val mode by viewModel.mode.collectAsStateWithLifecycle()
+                val cursorPoint by viewModel.cursor.collectAsStateWithLifecycle()
+
+                KioskScreen(
+                    uiState = uiState,
+                    mode = mode,
+                    cursor = cursorPoint,
+                    webContainer = webContainer,
+                    fullscreenContainer = fullscreenContainer,
+                    onViewportChanged = { width, height ->
+                        cursor.setBounds(width.toFloat(), height.toFloat())
+                        viewModel.onCursorMoved(cursor.point())
+                    },
+                    onRetry = ::reload,
+                )
+            }
+        }
+
+        viewModel.onLoadStarted()
+        val restored = savedInstanceState != null && host.restoreState(savedInstanceState)
+        if (!restored) host.load(AppConfig.TARGET_URL)
+    }
+
+    private fun dp(value: Float) = value * resources.displayMetrics.density
+
+    private fun reload() {
+        pageFocused = false
+        viewModel.onLoadStarted()
+        host.load(AppConfig.TARGET_URL)
+    }
+
+    /**
+     * A TV has no system bars worth showing. Re-applied on focus gain because
+     * returning from the launcher or a volume dialog brings them back.
+     */
+    private fun goImmersive() {
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            hide(WindowInsetsCompat.Type.systemBars())
+            systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) goImmersive()
+    }
+
+    private fun onModeChanged(mode: Mode) {
+        viewModel.onModeChanged(mode)
+        viewModel.onCursorMoved(cursor.point())
+        if (mode == Mode.FOCUS) host.requestPageFocus()
+        Toast.makeText(
+            this,
+            if (mode == Mode.CURSOR) R.string.cursor_mode_on else R.string.cursor_mode_off,
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    // ---------- input ----------
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // While an error overlay is up it owns the remote. Routing keys into a
+        // page that failed to load would swallow them and strand the viewer on
+        // a Retry button they cannot reach.
+        if (viewModel.uiState.value is KioskUiState.Failed) return super.dispatchKeyEvent(event)
+
+        // BACK leaves fullscreen video rather than navigating history, which is
+        // what every other video app on the platform does.
+        if (viewModel.fullscreen.value && event.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.action == KeyEvent.ACTION_UP) host.exitFullscreen()
+            return true
+        }
+
+        val press = KeyPress(
+            code = event.keyCode,
+            isDown = event.action == KeyEvent.ACTION_DOWN,
+            eventTime = event.eventTime,
+            repeatCount = event.repeatCount,
+        )
+        if (router.handleKey(press)) {
+            if (router.mode == Mode.CURSOR) viewModel.onCursorMoved(cursor.point())
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    // ---------- WebViewHost.Callbacks ----------
+
+    override fun onProgress(percent: Int) {
+        viewModel.onProgress(percent)
+        if (percent >= AppConfig.SPLASH_DISMISS_PROGRESS && !pageFocused) {
+            pageFocused = true
+            host.requestPageFocus()
+        }
+    }
+
+    override fun onMainFrameError() {
+        viewModel.onMainFrameError()
+    }
+
+    override fun onFatal() {
+        viewModel.onFatal()
+    }
+
+    override fun onFullscreen(view: View?) {
+        if (view == null) {
+            fullscreenContainer.removeAllViews()
+            fullscreenContainer.visibility = View.GONE
+            viewModel.onFullscreenChanged(false)
+            host.requestPageFocus()
+        } else {
+            fullscreenContainer.addView(
+                view,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            fullscreenContainer.visibility = View.VISIBLE
+            viewModel.onFullscreenChanged(true)
+            view.requestFocus()
+        }
+    }
+
+    // ---------- ShellActions ----------
+
+    override fun exit() = finishAndRemoveTask()
+
+    override fun warnBeforeExit() {
+        Toast.makeText(this, R.string.press_back_again, Toast.LENGTH_SHORT).show()
+    }
+
+    // ---------- lifecycle ----------
+
+    override fun onPause() {
+        host.onPause()
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        host.onResume()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        host.saveState(outState)
+    }
+
+    override fun onDestroy() {
+        host.destroy()
+        super.onDestroy()
+    }
+}
